@@ -1512,6 +1512,76 @@ class GraphRAGHandler(BaseVectorDatabaseHandler):
         return {"must": [{"key": k, "match": {"value": v}} for k, v in filter_dict.items()]}
 
 
+# Curated spaCy model catalog offered by the admin multiselect. It covers the
+# languages the entity extractor is expected to serve; the admin widget also
+# keeps any model already saved, so a custom/unknown model is never dropped.
+SPACY_MODEL_OPTIONS: List[str] = [
+    "en_core_web_sm",
+    "en_core_web_md",
+    "en_core_web_lg",
+    "en_core_web_trf",
+    "it_core_news_sm",
+    "it_core_news_md",
+    "it_core_news_lg",
+    "de_core_news_sm",
+    "de_core_news_md",
+    "de_core_news_lg",
+    "fr_core_news_sm",
+    "fr_core_news_md",
+    "fr_core_news_lg",
+    "es_core_news_sm",
+    "es_core_news_md",
+    "es_core_news_lg",
+    "pt_core_news_sm",
+    "pt_core_news_md",
+    "pt_core_news_lg",
+    "nl_core_news_sm",
+    "nl_core_news_md",
+    "nl_core_news_lg",
+    "zh_core_web_sm",
+    "zh_core_web_md",
+    "zh_core_web_lg",
+    "zh_core_web_trf",
+    "ja_core_news_sm",
+    "ja_core_news_md",
+    "ja_core_news_lg",
+    "ko_core_news_sm",
+    "ko_core_news_md",
+    "ko_core_news_lg",
+    "el_core_news_sm",
+    "el_core_news_md",
+    "el_core_news_lg",
+    "nb_core_news_sm",
+    "nb_core_news_md",
+    "nb_core_news_lg",
+    "da_core_news_sm",
+    "da_core_news_md",
+    "da_core_news_lg",
+    "sv_core_news_sm",
+    "sv_core_news_md",
+    "sv_core_news_lg",
+    "fi_core_news_sm",
+    "fi_core_news_md",
+    "fi_core_news_lg",
+    "pl_core_news_sm",
+    "pl_core_news_md",
+    "pl_core_news_lg",
+    "ro_core_news_sm",
+    "ro_core_news_md",
+    "ro_core_news_lg",
+    "ru_core_news_sm",
+    "ru_core_news_md",
+    "ru_core_news_lg",
+    "uk_core_news_sm",
+    "uk_core_news_md",
+    "uk_core_news_lg",
+    "ca_core_news_sm",
+    "ca_core_news_md",
+    "ca_core_news_lg",
+    "xx_ent_wiki_sm",
+]
+
+
 class Neo4jGraphRAGConfig(VectorDatabaseSettings):
     # Neo4j connection
     neo4j_uri: str = Field(default="neo4j://localhost:7687", description="Neo4j URI")
@@ -1535,6 +1605,7 @@ class Neo4jGraphRAGConfig(VectorDatabaseSettings):
     spacy_models: Dict[str, str] = Field(
         default={"en": "en_core_web_lg"},
         description="spaCy model names for different languages (e.g. {'en': 'en_core_web_lg', 'de': 'de_core_news_lg'})",
+        json_schema_extra={"x-widget": "spacy-models", "x-options": SPACY_MODEL_OPTIONS},
     )
     extra_technology_patterns: List[str] | None = Field(
         default=[],
