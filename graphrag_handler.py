@@ -1582,13 +1582,97 @@ SPACY_MODEL_OPTIONS: List[str] = [
 ]
 
 
+# Curated JSON Schema for the free-form ``neo4j_kwargs`` mapping. It documents
+# the Neo4j Python driver ``GraphDatabase.driver(**config)`` options so the
+# admin JSON editor can suggest them; ``additionalProperties`` stays true so
+# any other driver option is still accepted.
+NEO4J_KWARGS_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": True,
+    "properties": {
+        "max_connection_lifetime": {
+            "type": "number",
+            "description": "Maximum time in seconds a connection may be reused before being closed.",
+        },
+        "max_connection_pool_size": {
+            "type": "integer",
+            "description": "Maximum number of connections kept in the driver pool.",
+        },
+        "connection_acquisition_timeout": {
+            "type": "number",
+            "description": "Seconds to wait for a free connection from the pool.",
+        },
+        "connection_timeout": {
+            "type": "number",
+            "description": "Seconds to wait for a TCP connection to be established.",
+        },
+        "max_transaction_retry_time": {
+            "type": "number",
+            "description": "Seconds the driver retries a failed transaction before giving up.",
+        },
+        "encrypted": {
+            "type": "boolean",
+            "description": "Encrypt traffic to the server.",
+        },
+        "trust": {
+            "type": "string",
+            "enum": [
+                "TRUST_ALL_CERTIFICATES",
+                "TRUST_SYSTEM_CA_SIGNED_CERTIFICATES",
+                "TRUST_CUSTOM_CA_SIGNED_CERTIFICATES",
+            ],
+            "description": "Certificate trust mode for encrypted connections.",
+        },
+        "trusted_certificates": {
+            "type": "string",
+            "description": "PEM file with certificates trusted for encrypted connections.",
+        },
+        "user_agent": {
+            "type": "string",
+            "description": "Custom user agent string sent to the server.",
+        },
+        "keep_alive": {
+            "type": "boolean",
+            "description": "Send TCP keep-alive probes on idle connections.",
+        },
+        "liveness_check_timeout": {
+            "type": "number",
+            "description": "Seconds before an idle connection is checked for liveness (0 disables).",
+        },
+        "telemetry_disabled": {
+            "type": "boolean",
+            "description": "Disable driver telemetry collection.",
+        },
+        "notifications_min_severity": {
+            "type": "string",
+            "enum": ["DISABLED", "WARNING", "INFORMATION", "OFF"],
+            "description": "Minimum severity of server notifications surfaced by the driver.",
+        },
+        "notifications_disabled_categories": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Notification categories the driver should suppress.",
+        },
+        "warn_notification_severity": {
+            "type": "string",
+            "enum": ["WARNING", "INFORMATION", "OFF"],
+            "description": "Severity at which server notifications are logged as warnings.",
+        },
+    },
+}
+
+
 class Neo4jGraphRAGConfig(VectorDatabaseSettings):
     # Neo4j connection
     neo4j_uri: str = Field(default="neo4j://localhost:7687", description="Neo4j URI")
     neo4j_user: str = Field(default="neo4j", description="Neo4j username")
     neo4j_password: str | None = Field(default=None, description="Neo4j password")
     neo4j_database: str = Field(default="neo4j", description="Neo4j database name")
-    neo4j_kwargs: Dict = Field(default={}, description="Neo4j extra arguments, as a dictionary")
+    neo4j_kwargs: Dict = Field(
+        default={},
+        description="Neo4j extra arguments, as a dictionary",
+        json_schema_extra={"x-schema": NEO4J_KWARGS_SCHEMA},
+    )
 
     # Vector indexes
     document_vector_index: str = Field(default="document_embeddings", description="Name of the document vector index")
@@ -1614,6 +1698,7 @@ class Neo4jGraphRAGConfig(VectorDatabaseSettings):
             "Useful for domain-specific keywords or non-English tech terms not "
             "covered by the built-in list (e.g. [r'\\b(MioFramework|AltroTool)\\b'])."
         ),
+        json_schema_extra={"x-widget": "lines"},
     )
 
     # Graph retrieval
