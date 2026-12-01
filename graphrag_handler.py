@@ -1581,6 +1581,10 @@ SPACY_MODEL_OPTIONS: List[str] = [
     "xx_ent_wiki_sm",
 ]
 
+# The admin multiselect stores one model per language: the prefix before the
+# first underscore is the language key (e.g. en_core_web_lg -> en).
+SPACY_MODEL_KEYS = {m: m.split("_")[0] for m in SPACY_MODEL_OPTIONS}
+
 
 # Curated JSON Schema for the free-form ``neo4j_kwargs`` mapping. It documents
 # the Neo4j Python driver ``GraphDatabase.driver(**config)`` options so the
@@ -1689,7 +1693,11 @@ class Neo4jGraphRAGConfig(VectorDatabaseSettings):
     spacy_models: Dict[str, str] = Field(
         default={"en": "en_core_web_lg"},
         description="spaCy model names for different languages (e.g. {'en': 'en_core_web_lg', 'de': 'de_core_news_lg'})",
-        json_schema_extra={"x-widget": "spacy-models", "x-options": SPACY_MODEL_OPTIONS},
+        json_schema_extra={
+            "x-widget": "multiselect",
+            "x-options": SPACY_MODEL_OPTIONS,
+            "x-key-map": SPACY_MODEL_KEYS,
+        },
     )
     extra_technology_patterns: List[str] | None = Field(
         default=[],
