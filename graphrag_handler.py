@@ -5748,13 +5748,171 @@ DETACH DELETE e
 """
 
 
+# Curated spaCy model catalog offered by the admin multiselect. It covers the
+# languages the entity extractor is expected to serve; the admin widget also
+# keeps any model already saved, so a custom/unknown model is never dropped.
+SPACY_MODEL_OPTIONS: List[str] = [
+    "en_core_web_sm",
+    "en_core_web_md",
+    "en_core_web_lg",
+    "en_core_web_trf",
+    "it_core_news_sm",
+    "it_core_news_md",
+    "it_core_news_lg",
+    "de_core_news_sm",
+    "de_core_news_md",
+    "de_core_news_lg",
+    "fr_core_news_sm",
+    "fr_core_news_md",
+    "fr_core_news_lg",
+    "es_core_news_sm",
+    "es_core_news_md",
+    "es_core_news_lg",
+    "pt_core_news_sm",
+    "pt_core_news_md",
+    "pt_core_news_lg",
+    "nl_core_news_sm",
+    "nl_core_news_md",
+    "nl_core_news_lg",
+    "zh_core_web_sm",
+    "zh_core_web_md",
+    "zh_core_web_lg",
+    "zh_core_web_trf",
+    "ja_core_news_sm",
+    "ja_core_news_md",
+    "ja_core_news_lg",
+    "ko_core_news_sm",
+    "ko_core_news_md",
+    "ko_core_news_lg",
+    "el_core_news_sm",
+    "el_core_news_md",
+    "el_core_news_lg",
+    "nb_core_news_sm",
+    "nb_core_news_md",
+    "nb_core_news_lg",
+    "da_core_news_sm",
+    "da_core_news_md",
+    "da_core_news_lg",
+    "sv_core_news_sm",
+    "sv_core_news_md",
+    "sv_core_news_lg",
+    "fi_core_news_sm",
+    "fi_core_news_md",
+    "fi_core_news_lg",
+    "pl_core_news_sm",
+    "pl_core_news_md",
+    "pl_core_news_lg",
+    "ro_core_news_sm",
+    "ro_core_news_md",
+    "ro_core_news_lg",
+    "ru_core_news_sm",
+    "ru_core_news_md",
+    "ru_core_news_lg",
+    "uk_core_news_sm",
+    "uk_core_news_md",
+    "uk_core_news_lg",
+    "ca_core_news_sm",
+    "ca_core_news_md",
+    "ca_core_news_lg",
+    "xx_ent_wiki_sm",
+]
+
+# The admin multiselect stores one model per language: the prefix before the
+# first underscore is the language key (e.g. en_core_web_lg -> en).
+SPACY_MODEL_KEYS = {m: m.split("_")[0] for m in SPACY_MODEL_OPTIONS}
+
+
+# Curated JSON Schema for the free-form ``neo4j_kwargs`` mapping. It documents
+# the Neo4j Python driver ``GraphDatabase.driver(**config)`` options so the
+# admin JSON editor can suggest them; ``additionalProperties`` stays true so
+# any other driver option is still accepted.
+NEO4J_KWARGS_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": True,
+    "properties": {
+        "max_connection_lifetime": {
+            "type": "number",
+            "description": "Maximum time in seconds a connection may be reused before being closed.",
+        },
+        "max_connection_pool_size": {
+            "type": "integer",
+            "description": "Maximum number of connections kept in the driver pool.",
+        },
+        "connection_acquisition_timeout": {
+            "type": "number",
+            "description": "Seconds to wait for a free connection from the pool.",
+        },
+        "connection_timeout": {
+            "type": "number",
+            "description": "Seconds to wait for a TCP connection to be established.",
+        },
+        "max_transaction_retry_time": {
+            "type": "number",
+            "description": "Seconds the driver retries a failed transaction before giving up.",
+        },
+        "encrypted": {
+            "type": "boolean",
+            "description": "Encrypt traffic to the server.",
+        },
+        "trust": {
+            "type": "string",
+            "enum": [
+                "TRUST_ALL_CERTIFICATES",
+                "TRUST_SYSTEM_CA_SIGNED_CERTIFICATES",
+                "TRUST_CUSTOM_CA_SIGNED_CERTIFICATES",
+            ],
+            "description": "Certificate trust mode for encrypted connections.",
+        },
+        "trusted_certificates": {
+            "type": "string",
+            "description": "PEM file with certificates trusted for encrypted connections.",
+        },
+        "user_agent": {
+            "type": "string",
+            "description": "Custom user agent string sent to the server.",
+        },
+        "keep_alive": {
+            "type": "boolean",
+            "description": "Send TCP keep-alive probes on idle connections.",
+        },
+        "liveness_check_timeout": {
+            "type": "number",
+            "description": "Seconds before an idle connection is checked for liveness (0 disables).",
+        },
+        "telemetry_disabled": {
+            "type": "boolean",
+            "description": "Disable driver telemetry collection.",
+        },
+        "notifications_min_severity": {
+            "type": "string",
+            "enum": ["DISABLED", "WARNING", "INFORMATION", "OFF"],
+            "description": "Minimum severity of server notifications surfaced by the driver.",
+        },
+        "notifications_disabled_categories": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Notification categories the driver should suppress.",
+        },
+        "warn_notification_severity": {
+            "type": "string",
+            "enum": ["WARNING", "INFORMATION", "OFF"],
+            "description": "Severity at which server notifications are logged as warnings.",
+        },
+    },
+}
+
+
 class Neo4jGraphRAGConfig(VectorDatabaseSettings):
     # Neo4j connection
     neo4j_uri: str = Field(default="neo4j://localhost:7687", description="Neo4j URI")
     neo4j_user: str = Field(default="neo4j", description="Neo4j username")
     neo4j_password: str | None = Field(default=None, description="Neo4j password")
     neo4j_database: str = Field(default="neo4j", description="Neo4j database name")
-    neo4j_kwargs: Dict = Field(default={}, description="Neo4j extra arguments, as a dictionary")
+    neo4j_kwargs: Dict = Field(
+        default={},
+        description="Neo4j extra arguments, as a dictionary",
+        json_schema_extra={"x-schema": NEO4J_KWARGS_SCHEMA},
+    )
 
     # Vector indexes
     document_vector_index: str = Field(default="document_embeddings", description="Name of the document vector index")
@@ -5771,6 +5929,11 @@ class Neo4jGraphRAGConfig(VectorDatabaseSettings):
     spacy_models: Dict[str, str] = Field(
         default={"en": "en_core_web_lg"},
         description="spaCy model names for different languages (e.g. {'en': 'en_core_web_lg', 'de': 'de_core_news_lg'})",
+        json_schema_extra={
+            "x-widget": "multiselect",
+            "x-options": SPACY_MODEL_OPTIONS,
+            "x-key-map": SPACY_MODEL_KEYS,
+        },
     )
     extra_technology_patterns: List[str] | None = Field(
         default=[],
@@ -5779,6 +5942,7 @@ class Neo4jGraphRAGConfig(VectorDatabaseSettings):
             "Useful for domain-specific keywords or non-English tech terms not "
             "covered by the built-in list (e.g. [r'\\b(MioFramework|AltroTool)\\b'])."
         ),
+        json_schema_extra={"x-widget": "lines"},
     )
 
     # Graph retrieval
