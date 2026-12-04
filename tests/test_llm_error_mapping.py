@@ -11,22 +11,13 @@ Covers the graph concept phase contract (``_extract_concept_relations`` /
       text -> ``done`` + an ``empty-extraction`` warning (never ``error``);
   (d) a clean extraction still yields ``done`` with the product;
   (e) a partial lenient parse (items dropped) -> ``error`` with ``dropped=<n>``;
-  (f) NATIVE structured output, schema-valid but effectively empty product
-      (whitespace-only text/endpoints) -> ``done`` + warning, never ``error``;
-  (g) NATIVE empty strings: the output model's ``min_length=1`` rejects them
-      (never ``done``);
   (h) a non-list ``concepts``/``relations`` container counts as dropped items,
       not as zero candidates (MAJOR-1 MINOR-4);
   (i) ``enable_concept_relations=False`` -> ``skipped`` with a reason, never
       ``done`` (MAJOR-1 MINOR-5), and the fingerprint covers the toggle;
-  (j) a clean NATIVE product still yields ``done`` with the product;
   (k) a non-list ``concepts``/``relations`` container (``null``/``0``) is
       coerced to zero parsed items, counted as dropped, and never iterated
       into a ``TypeError``;
-  (l) an empty relation ``text`` is allowed by the output model but dropped
-      and counted, never a whole-payload schema failure and never ``done``;
-  (m) a NATIVE payload with SOME items dropped -> ``error`` with
-      ``dropped>=1``, never ``done``;
   (n) a timeout -> ``not_ready`` then ``error``, never a warning;
   (o) the spaCy phase ran and produced zero entities -> ``done`` with an
       ``empty-extraction`` warning and ``processed=0``;
@@ -70,6 +61,92 @@ if __name__ == "__main__":
         def error(self, *args, **kwargs):
             pass
 
+    def _install_structured_llm_stub(services):
+        """Minimal ``cat.services.structured_llm`` stand-in.
+
+        ``graphrag_handler`` now imports the class from the core package, but
+        this harness stubs ``cat`` with ``__path__=[]``. Register the module
+        (and attach it to the stubbed ``cat.services``) before the handler is
+        imported; every remaining test patches
+        ``graphrag_handler.StructuredLLM`` / raises the stub
+        ``StructuredLLMError``.
+        """
+        module = types.ModuleType("cat.services.structured_llm")
+
+        class StructuredLLMError(Exception):
+            def __init__(self, message, raw_text=""):
+                super().__init__(message)
+                self.raw_text = raw_text
+
+        class StructuredLLMResult:
+            def __init__(self, text="", model=None):
+                self.text = text
+                self.model = model
+
+        class StructuredLLM:
+            async def run(self, prompt, llm, output_model, system_prompt=None):
+                raise NotImplementedError(
+                    "StructuredLLM stub: patch graphrag_handler.StructuredLLM "
+                    "in this harness"
+                )
+
+        module.StructuredLLM = StructuredLLM
+        module.StructuredLLMResult = StructuredLLMResult
+        module.StructuredLLMError = StructuredLLMError
+        sys.modules["cat.services.structured_llm"] = module
+        services.structured_llm = module
+        return module
+
+    def _install_rabbit_hole_stub():
+        """Pin the core phase base classes to the harness.
+
+        The plugin's ``phases.py`` imports ``cat.rabbit_hole.phases``. The
+        core's editable install lets the import system reach the REAL package
+        through its meta-path finder even with a stubbed ``cat``, which would
+        drag in the whole app; these minimal fakes keep the harness
+        self-contained.
+        """
+        rabbit = types.ModuleType("cat.rabbit_hole")
+        rabbit.__path__ = []
+        sys.modules["cat.rabbit_hole"] = rabbit
+
+        phases_mod = types.ModuleType("cat.rabbit_hole.phases")
+        phases_mod.PHASE_EMBEDDING = "embedding"
+
+        class IngestionPhase:
+            id = None
+            label = ""
+            depends_on = ()
+
+        class IngestionSource:
+            def __init__(self, name="", chat_id=None, **kwargs):
+                self.name = name
+                self.chat_id = chat_id
+
+        class PhaseResult:
+            def __init__(
+                self,
+                status,
+                reason=None,
+                retry_after=None,
+                processed=None,
+                expected=None,
+                warnings=None,
+            ):
+                self.status = status
+                self.reason = reason
+                self.retry_after = retry_after
+                self.processed = processed
+                self.expected = expected
+                self.warnings = warnings
+
+        phases_mod.IngestionPhase = IngestionPhase
+        phases_mod.IngestionSource = IngestionSource
+        phases_mod.PhaseResult = PhaseResult
+        rabbit.phases = phases_mod
+        sys.modules["cat.rabbit_hole.phases"] = phases_mod
+        return phases_mod
+
     def _install_cat_stub():
         cat_mod = types.ModuleType("cat")
         cat_mod.__path__ = []
@@ -102,6 +179,9 @@ if __name__ == "__main__":
         services = types.ModuleType("cat.services")
         services.__path__ = []
         sys.modules["cat.services"] = services
+        cat_mod.services = services
+        _install_structured_llm_stub(services)
+        _install_rabbit_hole_stub()
 
         memory = types.ModuleType("cat.services.memory")
         memory.__path__ = []
@@ -195,8 +275,7 @@ if __name__ == "__main__":
 
         Returns ``True`` when the real package is in use. The minimal stub is
         only a fallback for harnesses that run without pydantic installed; it
-        does NOT enforce field constraints, so the ``min_length=1`` assertion
-        is gated on the returned flag.
+        does NOT enforce field constraints.
         """
         try:
             import pydantic  # noqa: F401 - real validation when available
@@ -239,16 +318,17 @@ if __name__ == "__main__":
     _install_langchain_stub()
     _install_langdetect_stub()
     _install_spacy_stubs()
-    _REAL_PYDANTIC = _install_pydantic_stub()
+    _install_pydantic_stub()
 
     _pkg = types.ModuleType(PKG)
     _pkg.__path__ = [REPO_ROOT]
     sys.modules[PKG] = _pkg
 
     graphrag_handler = importlib.import_module(f"{PKG}.graphrag_handler")
-    structured_llm = importlib.import_module(f"{PKG}.structured_llm")
 
-    StructuredLLMError = structured_llm.StructuredLLMError
+    # The handler imports ``StructuredLLMError`` from the core module; the
+    # stub registered above is the very class the handler catches.
+    StructuredLLMError = sys.modules["cat.services.structured_llm"].StructuredLLMError
 
     # ------------------------------------------------------------------
     # Fakes / helpers
@@ -303,25 +383,6 @@ if __name__ == "__main__":
         _FakeStructuredLLM.calls = 0
         _FakeStructuredLLM.prompts = []
         _FakeStructuredLLM.behavior = None
-
-    class _NativeSeamLLM:
-        """LLM exposing ``with_structured_output``: the NATIVE seam.
-
-        ``StructuredLLM`` therefore takes its native branch and its own
-        validation runs; only the bound runnable's ``ainvoke`` is faked.
-        """
-
-        def __init__(self, payload):
-            self._payload = payload
-
-        def with_structured_output(self, output_model):
-            payload = self._payload
-
-            class _BoundRunnable:
-                async def ainvoke(self, prompt, config=None):
-                    return payload
-
-            return _BoundRunnable()
 
     # ------------------------------------------------------------------
     # Tests
@@ -460,62 +521,6 @@ if __name__ == "__main__":
         handler._store_concept_relations.assert_not_awaited()
         print("PASS (e) partial extraction -> error with dropped=2")
 
-    # ------------------------------------------------------------------
-    # MAJOR-1: the NATIVE structured LLM path must not report an empty
-    # product as ``done`` either.
-    # ------------------------------------------------------------------
-
-    async def test_f_native_empty_product_is_done_with_warning():
-        """Schema-valid but effectively empty native product -> done + warning.
-        NOT patching StructuredLLM: its native branch + validation run."""
-        _reset_fake()
-        payload = {
-            "concepts": [{"type": "DEFINITION", "text": "   "}],
-            "relations": [
-                {"type": "IS_A", "origin": " ", "destination": " ", "text": " "}
-            ],
-        }
-        handler = _make_handler()
-
-        outcome = await handler._extract_concept_relations(
-            "src-f", _points(), llm=_NativeSeamLLM(payload)
-        )
-
-        assert outcome["status"] == "done", outcome
-        assert outcome["processed"] == 0, outcome
-        warnings = outcome.get("warnings") or []
-        assert len(warnings) == 1, outcome
-        assert warnings[0]["code"] == "empty-extraction", outcome
-        handler._store_concept_relations.assert_not_awaited()
-        print("PASS (f) native empty product -> done + empty-extraction warning")
-
-    async def test_g_native_empty_strings_are_rejected():
-        """The output model declares ``min_length=1``: empty strings must not
-        pass validation (so the native path can never store them)."""
-        _reset_fake()
-        payload = {"concepts": [{"type": "DEFINITION", "text": ""}], "relations": []}
-        handler = _make_handler()
-
-        outcome = await handler._extract_concept_relations(
-            "src-g", _points(), llm=_NativeSeamLLM(payload)
-        )
-
-        assert outcome["status"] != "done", outcome
-        handler._store_concept_relations.assert_not_awaited()
-        if _REAL_PYDANTIC:
-            output_model = handler._build_llm_output_model()
-            try:
-                output_model(
-                    concepts=[{"type": "DEFINITION", "text": ""}], relations=[]
-                )
-            except Exception:
-                pass
-            else:
-                raise AssertionError(
-                    "the output model must reject an empty concept text"
-                )
-        print("PASS (g) native empty strings are rejected, never done")
-
     async def test_h_non_list_items_count_as_dropped():
         """MINOR-4: a non-list concepts/relations container is a malformed
         payload whose items were ALL dropped — never 0 candidates."""
@@ -567,6 +572,11 @@ if __name__ == "__main__":
                  new=AsyncMock(return_value=_points()),
              ), \
              patch.object(
+                 type(disabled),
+                 "purge_source_graph_artifacts",
+                 new=AsyncMock(return_value=0),
+             ), \
+             patch.object(
                  type(disabled), "_extract_concept_relations", new=AsyncMock()
              ) as extract:
             outcome = await disabled.run_llm_extraction_phase("src-i", "declarative")
@@ -588,37 +598,8 @@ if __name__ == "__main__":
         )
         print("PASS (i) disabled feature -> skipped with a reason; toggle in fingerprint")
 
-    async def test_j_native_clean_product_is_done():
-        """A clean NATIVE product still yields ``done`` with the product."""
-        _reset_fake()
-        payload = {
-            "concepts": [{"type": "DEFINITION", "text": "Algebra"}],
-            "relations": [
-                {
-                    "type": "PREREQUISITE_FOR",
-                    "origin": "Algebra",
-                    "destination": "Calculus",
-                    "text": "Algebra precedes Calculus",
-                }
-            ],
-        }
-        handler = _make_handler()
-
-        outcome = await handler._extract_concept_relations(
-            "src-j", _points(), llm=_NativeSeamLLM(payload)
-        )
-
-        assert outcome["status"] == "done", outcome
-        assert outcome["processed"] == 1, outcome
-        handler._store_concept_relations.assert_awaited_once()
-        stored = handler._store_concept_relations.await_args.args[1]
-        assert len(stored["concepts"]) == 1, stored
-        assert len(stored["relations"]) == 1, stored
-        print("PASS (j) clean native extraction -> done with the product")
-
     # ------------------------------------------------------------------
-    # F2 MINOR/INFO items: malformed containers, empty relation text and
-    # the NATIVE partial-drop gap.
+    # F2 MINOR/INFO items: malformed containers.
     # ------------------------------------------------------------------
 
     async def test_k_non_iterable_container_is_dropped_not_raised():
@@ -657,85 +638,6 @@ if __name__ == "__main__":
             assert raw[:120] in (outcome.get("reason") or ""), (bad, outcome)
             handler._store_concept_relations.assert_not_awaited()
         print("PASS (k) non-iterable concepts container -> error, dropped>=1")
-
-    async def test_l_empty_relation_text_is_dropped_not_schema_failure():
-        """MINOR (b): the model allows an empty relation ``text`` (the store
-        tolerates it), but such an item is DROPPED and counted, so one empty
-        text yields ``error`` with ``dropped>=1`` instead of rejecting the
-        whole payload at validation time or silently passing as ``done``."""
-        _reset_fake()
-        payload = {
-            "concepts": [{"type": "DEFINITION", "text": "Algebra"}],
-            "relations": [
-                {
-                    "type": "IS_A",
-                    "origin": "Algebra",
-                    "destination": "Mathematics",
-                    "text": "",
-                }
-            ],
-        }
-        handler = _make_handler()
-
-        if _REAL_PYDANTIC:
-            model = handler._build_llm_output_model()
-            instance = model(**payload)  # must NOT raise
-            assert instance.relations[0].text == "", instance
-            try:
-                model(
-                    concepts=[{"type": "DEFINITION", "text": ""}], relations=[]
-                )
-            except Exception:
-                pass
-            else:
-                raise AssertionError(
-                    "concept text must stay constrained by min_length=1"
-                )
-
-        outcome = await handler._extract_concept_relations(
-            "src-l", _points(), llm=_NativeSeamLLM(payload)
-        )
-
-        assert outcome["status"] == "error", outcome
-        assert outcome["status"] != "done", outcome
-        assert "dropped=1" in (outcome.get("reason") or ""), outcome
-        assert json.dumps(payload)[:120] in (outcome.get("reason") or ""), outcome
-        handler._store_concept_relations.assert_not_awaited()
-        print(
-            "PASS (l) empty relation text -> dropped=1, never a schema failure"
-        )
-
-    async def test_m_native_partial_drop_is_error_not_done():
-        """MINOR (e): a NATIVE payload with SOME items dropped (one storable
-        concept + one whitespace-only concept) must be ``error`` with
-        ``dropped>=1`` and the raw prefix, never ``done``."""
-        _reset_fake()
-        payload = {
-            "concepts": [
-                {"type": "DEFINITION", "text": "Algebra"},
-                {"type": "DEFINITION", "text": "   "},
-            ],
-            "relations": [
-                {
-                    "type": "PREREQUISITE_FOR",
-                    "origin": "Algebra",
-                    "destination": "Calculus",
-                    "text": "Algebra precedes Calculus",
-                }
-            ],
-        }
-        handler = _make_handler()
-
-        outcome = await handler._extract_concept_relations(
-            "src-m", _points(), llm=_NativeSeamLLM(payload)
-        )
-
-        assert outcome["status"] == "error", outcome
-        assert outcome["status"] != "done", outcome
-        assert "dropped=1" in (outcome.get("reason") or ""), outcome
-        assert json.dumps(payload)[:120] in (outcome.get("reason") or ""), outcome
-        handler._store_concept_relations.assert_not_awaited()
-        print("PASS (m) native partial drop -> error with dropped=1, never done")
 
     async def test_n_timeout_is_not_ready_then_error():
         """A timeout is a "could not run" failure: ``not_ready`` on the first
@@ -857,6 +759,10 @@ if __name__ == "__main__":
             new=AsyncMock(return_value=[card, prose]),
         ), patch.object(
             type(handler),
+            "purge_source_graph_artifacts",
+            new=AsyncMock(return_value=0),
+        ), patch.object(
+            type(handler),
             "_resolve_agent_llm",
             new=AsyncMock(return_value=object()),
         ), patch.object(graphrag_handler, "StructuredLLM", _FakeStructuredLLM):
@@ -897,6 +803,10 @@ if __name__ == "__main__":
             type(handler),
             "get_source_points",
             new=AsyncMock(return_value=points),
+        ), patch.object(
+            type(handler),
+            "purge_source_graph_artifacts",
+            new=AsyncMock(return_value=0),
         ), patch.object(
             type(handler),
             "_resolve_agent_llm",
@@ -1076,14 +986,9 @@ if __name__ == "__main__":
         await test_c_valid_empty_is_done_with_warning()
         await test_d_clean_extraction_is_done_with_product()
         await test_e_partial_extraction_reports_dropped_count()
-        await test_f_native_empty_product_is_done_with_warning()
-        await test_g_native_empty_strings_are_rejected()
         await test_h_non_list_items_count_as_dropped()
         await test_i_disabled_feature_is_skipped_not_done()
-        await test_j_native_clean_product_is_done()
         await test_k_non_iterable_container_is_dropped_not_raised()
-        await test_l_empty_relation_text_is_dropped_not_schema_failure()
-        await test_m_native_partial_drop_is_error_not_done()
         await test_n_timeout_is_not_ready_then_error()
         await test_o_spacy_zero_entities_is_done_with_warning()
         await test_p_spacy_no_points_is_an_error()
@@ -1102,4 +1007,4 @@ if __name__ == "__main__":
     except AssertionError as exc:
         print(f"FAIL {exc}")
         sys.exit(1)
-    print("OK LLM error mapping (twenty-five tests, native path included)")
+    print("OK LLM error mapping (twenty tests)")

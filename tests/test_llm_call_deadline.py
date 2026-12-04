@@ -55,6 +55,41 @@ if __name__ == "__main__":
         def error(self, *args, **kwargs):
             pass
 
+    def _install_structured_llm_stub(services):
+        """Minimal ``cat.services.structured_llm`` stand-in.
+
+        ``graphrag_handler`` now imports the class from the core package, but
+        this harness stubs ``cat`` with ``__path__=[]``. Register the module
+        (and attach it to the stubbed ``cat.services``) before the handler is
+        imported; tests that inject behaviour patch
+        ``graphrag_handler.StructuredLLM`` themselves.
+        """
+        module = types.ModuleType("cat.services.structured_llm")
+
+        class StructuredLLMError(Exception):
+            def __init__(self, message, raw_text=""):
+                super().__init__(message)
+                self.raw_text = raw_text
+
+        class StructuredLLMResult:
+            def __init__(self, text="", model=None):
+                self.text = text
+                self.model = model
+
+        class StructuredLLM:
+            async def run(self, prompt, llm, output_model, system_prompt=None):
+                raise NotImplementedError(
+                    "StructuredLLM stub: patch graphrag_handler.StructuredLLM "
+                    "in this harness"
+                )
+
+        module.StructuredLLM = StructuredLLM
+        module.StructuredLLMResult = StructuredLLMResult
+        module.StructuredLLMError = StructuredLLMError
+        sys.modules["cat.services.structured_llm"] = module
+        services.structured_llm = module
+        return module
+
     def _install_cat_stub():
         cat_mod = types.ModuleType("cat")
         cat_mod.__path__ = []
@@ -87,6 +122,8 @@ if __name__ == "__main__":
         services = types.ModuleType("cat.services")
         services.__path__ = []
         sys.modules["cat.services"] = services
+        cat_mod.services = services
+        _install_structured_llm_stub(services)
 
         memory = types.ModuleType("cat.services.memory")
         memory.__path__ = []

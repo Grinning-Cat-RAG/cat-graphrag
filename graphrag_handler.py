@@ -36,7 +36,7 @@ from .source_graph_writer import (
     GRAPH_WRITE_BATCH_MAX_ITEMS,
     write_source_graph,
 )
-from .structured_llm import StructuredLLM, StructuredLLMError
+from cat.services.structured_llm import StructuredLLM, StructuredLLMError
 from .tenant_write_lock import (
     TenantWriteLockTimeout,
     acquire_tenant_write_lock,

@@ -408,11 +408,12 @@ A few things are worth knowing before production use:
 | `constants.py` | Entity mappings, regex technology patterns, relation verb map, default concept/relation definitions |
 | `models.py` | Pydantic models for entities and extracted relations |
 | `epoch.py` / `versioning.py` | Generation-token helpers and versioned read/write decorators |
-| `structured_llm.py` | Structured JSON output helpers for the agent LLM |
 | `plugin.json` | Plugin metadata for Grinning Cat |
 | `pyproject.toml` | Python dependencies |
 | `tests/` | Standalone, import-safe behavioral harnesses (run as scripts) |
 | `scripts/` | `maintenance_agent.py` and `cleanup_null_vectors.py` utilities |
+
+Structured LLM output (native `with_structured_output` when supported, JSON-schema fallback otherwise) is provided by the core helper `cat.services.structured_llm`, not by a plugin-local module.
 
 ### Maintenance CLI
 

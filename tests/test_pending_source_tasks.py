@@ -141,7 +141,7 @@ if __name__ == "__main__":
         async def get_source_points(collection_name, src, chat_id=None):
             return [_Point(pid, f"content {pid}", source) for pid in point_ids]
 
-        async def purge(src, collection_name, chat_id=None):
+        async def purge(src, collection_name, chat_id=None, phase=None):
             events.append(("purge", src, collection_name, chat_id))
             handler._drop_source_tasks(src, chat_id)
             return len(point_ids)
@@ -227,7 +227,9 @@ if __name__ == "__main__":
 
     async def test_llm_phase_leaves_spacy_tasks_alone():
         """The LLM phase must not join/write the spaCy batch: a spaCy write
-        failure would be recorded as an LLM-phase error."""
+        failure would be recorded as an LLM-phase error. Its purge does drop
+        the source's pending tasks (a late result must not resurrect the
+        graph that was just removed), so no task survives to be joined."""
         source = "llm.pdf"
         writes = []
         handler = _make_handler(writes)
@@ -236,7 +238,9 @@ if __name__ == "__main__":
         result = await handler.run_llm_extraction_phase(source, DECLARATIVE)
         assert result["status"] == "skipped", result
         assert writes == [], f"LLM phase wrote the spaCy batch: {writes}"
-        assert handler._pending_source_tasks.get((source, None)), "LLM phase consumed the spaCy tasks"
+        assert (source, None) not in handler._pending_source_tasks, (
+            "the LLM phase purge must drop the source's pending tasks"
+        )
         print("PASS test_llm_phase_leaves_spacy_tasks_alone")
 
     async def test_similarity_failure_keeps_the_batch_complete():

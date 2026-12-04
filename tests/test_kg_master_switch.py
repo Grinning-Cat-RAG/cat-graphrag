@@ -68,6 +68,91 @@ class _StubLog:
         pass
 
 
+def _install_structured_llm_stub(services):
+    """Minimal ``cat.services.structured_llm`` stand-in.
+
+    ``graphrag_handler`` imports ``StructuredLLM`` from the core package, but
+    this harness stubs ``cat`` with ``__path__=[]``: register the module before
+    the handler is imported. Tests that inject behaviour patch
+    ``graphrag_handler.StructuredLLM`` themselves.
+    """
+    module = types.ModuleType("cat.services.structured_llm")
+
+    class StructuredLLMError(Exception):
+        def __init__(self, message, raw_text=""):
+            super().__init__(message)
+            self.raw_text = raw_text
+
+    class StructuredLLMResult:
+        def __init__(self, text="", model=None):
+            self.text = text
+            self.model = model
+
+    class StructuredLLM:
+        async def run(self, prompt, llm, output_model, system_prompt=None):
+            raise NotImplementedError(
+                "StructuredLLM stub: patch graphrag_handler.StructuredLLM "
+                "in this harness"
+            )
+
+    module.StructuredLLM = StructuredLLM
+    module.StructuredLLMResult = StructuredLLMResult
+    module.StructuredLLMError = StructuredLLMError
+    sys.modules["cat.services.structured_llm"] = module
+    services.structured_llm = module
+    return module
+
+
+def _install_rabbit_hole_stub():
+    """Pin the core phase base classes to the harness.
+
+    The plugin's ``phases.py`` imports ``cat.rabbit_hole.phases``. The core's
+    editable install lets the import system reach the REAL package through its
+    meta-path finder even with a stubbed ``cat``, which would drag in the whole
+    app; these minimal fakes keep the harness self-contained.
+    """
+    rabbit = types.ModuleType("cat.rabbit_hole")
+    rabbit.__path__ = []
+    sys.modules["cat.rabbit_hole"] = rabbit
+
+    phases_mod = types.ModuleType("cat.rabbit_hole.phases")
+    phases_mod.PHASE_EMBEDDING = "embedding"
+
+    class IngestionPhase:
+        id = None
+        label = ""
+        depends_on = ()
+
+    class IngestionSource:
+        def __init__(self, name="", chat_id=None, **kwargs):
+            self.name = name
+            self.chat_id = chat_id
+
+    class PhaseResult:
+        def __init__(
+            self,
+            status,
+            reason=None,
+            retry_after=None,
+            processed=None,
+            expected=None,
+            warnings=None,
+        ):
+            self.status = status
+            self.reason = reason
+            self.retry_after = retry_after
+            self.processed = processed
+            self.expected = expected
+            self.warnings = warnings
+
+    phases_mod.IngestionPhase = IngestionPhase
+    phases_mod.IngestionSource = IngestionSource
+    phases_mod.PhaseResult = PhaseResult
+    rabbit.phases = phases_mod
+    sys.modules["cat.rabbit_hole.phases"] = phases_mod
+    return phases_mod
+
+
 def _install_cat_stub():
     cat_mod = types.ModuleType("cat")
     cat_mod.__path__ = []  # look like a package root for submodule imports
@@ -102,6 +187,9 @@ def _install_cat_stub():
     services = types.ModuleType("cat.services")
     services.__path__ = []
     sys.modules["cat.services"] = services
+    cat_mod.services = services
+    _install_structured_llm_stub(services)
+    _install_rabbit_hole_stub()
 
     memory = types.ModuleType("cat.services.memory")
     memory.__path__ = []
