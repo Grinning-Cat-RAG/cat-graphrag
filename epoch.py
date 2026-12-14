@@ -73,6 +73,28 @@ class EpochMixin:
             )
             return "v1"
 
+    async def _peek_generation(self, tenant_id: Optional[str] = None) -> str:
+        """Read the tenant's generation token without writing.
+
+        Read-only, never creates the Epoch: runs only ``MATCH (e:Epoch
+        {tenant_id: $tenant_id}) RETURN e.generation AS gen``. Returns the
+        stored generation string, or ``"v1"`` when no Epoch node exists.
+        """
+        tenant_id = tenant_id or self.agent_id
+        await self._ensure_connected()
+        async with self._get_session() as session:
+            result = await session.run(
+                cast(
+                    LiteralString,
+                    "MATCH (e:Epoch {tenant_id: $tenant_id}) RETURN e.generation AS gen",
+                ),
+                tenant_id=tenant_id,
+            )
+            record = await result.single()
+            if record is not None and record["gen"]:
+                return str(record["gen"])
+            return "v1"
+
     async def _set_generation(self, tenant_id: str, gen: str) -> None:
         """Atomically set the tenant's generation token (single MERGE SET)."""
         await self._ensure_connected()
