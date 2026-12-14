@@ -264,9 +264,43 @@ if __name__ == "__main__":
             llm.with_structured_output(output_model)
             return _Result(_PRODUCT, json.dumps(_PRODUCT))
 
+    #: The exact OpenRouter HTTP 400 for an endpoint that mandates reasoning.
+    _MANDATORY_REASONING_ERROR = (
+        "Native structured output failed: Error code: 400 - "
+        "{'error': {'message': 'Reasoning is mandatory for this endpoint and "
+        "cannot be disabled.'}}"
+    )
+
+    class _ReasoningMandatoryOnceStructuredLLM:
+        """First structured call rejects disabled reasoning, the retry succeeds."""
+
+        calls = 0
+        captured = []
+
+        async def run(self, prompt, llm, output_model):
+            type(self).calls += 1
+            type(self).captured.append(llm)
+            llm.with_structured_output(output_model)
+            if type(self).calls == 1:
+                raise graphrag_handler.StructuredLLMError(
+                    _MANDATORY_REASONING_ERROR, ""
+                )
+            return _Result(_PRODUCT, json.dumps(_PRODUCT))
+
+    class _ReasoningMandatoryAlwaysStructuredLLM:
+        """Every structured call rejects disabled reasoning (terminal error)."""
+
+        calls = 0
+
+        async def run(self, prompt, llm, output_model):
+            type(self).calls += 1
+            llm.with_structured_output(output_model)
+            raise graphrag_handler.StructuredLLMError(
+                _MANDATORY_REASONING_ERROR, ""
+            )
+
     class _StreamingLLM:
         """ChatOpenAI-like LLM recording how the structured call is invoked."""
-
         streaming = True
         extra_body = None
         reasoning = None
@@ -476,6 +510,73 @@ if __name__ == "__main__":
             assert "extra_body" not in bound.bind_kwargs, (base, bound.bind_kwargs)
         print("PASS (g) reasoning override sent only to OpenRouter endpoints")
 
+    async def test_h_reasoning_mandatory_falls_back_to_low_effort():
+        """A mandatory-reasoning endpoint: retry ONCE with effort=low -> done."""
+        handler = _make_handler()
+        llm = _StreamingLLM()
+        _ReasoningMandatoryOnceStructuredLLM.calls = 0
+        _ReasoningMandatoryOnceStructuredLLM.captured = []
+        _set_env("5")
+        try:
+            with patch.object(
+                graphrag_handler,
+                "StructuredLLM",
+                _ReasoningMandatoryOnceStructuredLLM,
+            ):
+                outcome = await handler._llm_extract_relations(
+                    "text", llm=llm, attempt=1
+                )
+        finally:
+            _set_env(None)
+
+        assert outcome["status"] == "done", outcome
+        assert outcome["concepts"] == _PRODUCT["concepts"], outcome
+        assert _ReasoningMandatoryOnceStructuredLLM.calls == 2, (
+            _ReasoningMandatoryOnceStructuredLLM.calls
+        )
+        captured = _ReasoningMandatoryOnceStructuredLLM.captured
+        # first call keeps the default (reasoning disabled) ...
+        assert captured[0].call_kwargs.get("extra_body") == {
+            "reasoning": {"enabled": False}
+        }, captured[0].call_kwargs
+        # ... the retry sends the smallest ACCEPTED effort.
+        assert captured[1].call_kwargs.get("extra_body") == {
+            "reasoning": {"effort": "low"}
+        }, captured[1].call_kwargs
+        # the global LLM object is never mutated by either view.
+        assert getattr(llm, "streaming", None) is True, "global LLM was mutated"
+        assert llm.extra_body is None, "global LLM extra_body was mutated"
+        assert llm.reasoning is None, "global LLM reasoning was mutated"
+        print("PASS (h) reasoning-mandatory endpoint -> retry effort=low -> done")
+
+    async def test_i_reasoning_mandatory_fallback_failure_is_error():
+        """The effort=low retry also fails: terminal ``error``, never ``not_ready``."""
+        handler = _make_handler()
+        llm = _StreamingLLM()
+        _ReasoningMandatoryAlwaysStructuredLLM.calls = 0
+        _set_env("5")
+        try:
+            with patch.object(
+                graphrag_handler,
+                "StructuredLLM",
+                _ReasoningMandatoryAlwaysStructuredLLM,
+            ):
+                outcome = await handler._llm_extract_relations(
+                    "text", llm=llm, attempt=1
+                )
+        finally:
+            _set_env(None)
+
+        assert outcome["status"] == "error", outcome
+        assert outcome["status"] != "not_ready", outcome
+        assert "reasoning cannot be disabled" in (outcome.get("reason") or "").lower(), (
+            outcome
+        )
+        assert _ReasoningMandatoryAlwaysStructuredLLM.calls == 2, (
+            _ReasoningMandatoryAlwaysStructuredLLM.calls
+        )
+        print("PASS (i) reasoning-mandatory fallback failure -> error (terminal)")
+
     async def _main():
         await test_a_never_returning_llm_is_not_ready()
         await test_b_budget_exhausted_is_error_naming_timeout()
@@ -484,10 +585,12 @@ if __name__ == "__main__":
         await test_e_structured_call_disables_streaming_and_reasoning()
         await test_f_fallback_call_disables_reasoning()
         await test_g_reasoning_override_only_for_openrouter()
+        await test_h_reasoning_mandatory_falls_back_to_low_effort()
+        await test_i_reasoning_mandatory_fallback_failure_is_error()
 
     try:
         asyncio.run(_main())
     except AssertionError as exc:
         print(f"FAIL {exc}")
         sys.exit(1)
-    print("OK LLM call deadline (seven tests)")
+    print("OK LLM call deadline (nine tests)")

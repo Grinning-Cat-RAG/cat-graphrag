@@ -99,6 +99,14 @@ def llm_call_timeout_seconds() -> float:
 #: final JSON, not a chain of thought. The agent's global LLM is never mutated.
 EXTRACTION_REASONING_OVERRIDE: Dict[str, Any] = {"enabled": False}
 
+#: Fallback reasoning override for endpoints that MANDATE reasoning.
+#:
+#: ``openai/gpt-oss-120b`` rejects ``{"enabled": False}`` with HTTP 400
+#: "Reasoning is mandatory for this endpoint and cannot be disabled." The
+#: smallest accepted effort keeps the extraction call working (the final JSON
+#: is what matters, not the chain of thought); ``deepseek`` accepts it too.
+EXTRACTION_REASONING_FALLBACK: Dict[str, Any] = {"effort": "low"}
+
 
 def _supports_extra_body(llm: Any) -> bool:
     """Whether ``llm`` accepts a per-call ``extra_body`` (ChatOpenAI/OpenRouter)."""
@@ -126,11 +134,15 @@ def _is_openrouter(llm: Any) -> bool:
     return False
 
 
-def _extraction_call_kwargs(llm: Any) -> Dict[str, Any]:
+def _extraction_call_kwargs(
+    llm: Any, reasoning: Dict[str, Any] | None = None
+) -> Dict[str, Any]:
     """Per-call kwargs for the extraction invocation (never mutate ``llm``)."""
     kwargs: Dict[str, Any] = {"stream": False}
     if _supports_extra_body(llm) and _is_openrouter(llm):
-        kwargs["extra_body"] = {"reasoning": dict(EXTRACTION_REASONING_OVERRIDE)}
+        kwargs["extra_body"] = {
+            "reasoning": dict(reasoning or EXTRACTION_REASONING_OVERRIDE)
+        }
     return kwargs
 
 
@@ -156,10 +168,10 @@ class _NonStreamingStructuredLLM:
     #: Exposed so a caller/test can assert streaming is off for this view.
     streaming = False
 
-    def __init__(self, llm: Any):
+    def __init__(self, llm: Any, reasoning: Dict[str, Any] | None = None):
         self._llm = llm
         #: Exposed so a caller/test can assert the per-call override.
-        self.call_kwargs = _extraction_call_kwargs(llm)
+        self.call_kwargs = _extraction_call_kwargs(llm, reasoning)
 
     def with_structured_output(self, output_model: Any) -> Any:
         try:
@@ -187,14 +199,27 @@ class _NonStreamingStructuredLLM:
         return getattr(self._llm, name)
 
 
-def _without_streaming(llm: Any) -> Any:
+def _without_streaming(llm: Any, reasoning: Dict[str, Any] | None = None) -> Any:
     """Return a no-streaming view of ``llm`` for the structured call (no reasoning on OpenRouter)."""
     if hasattr(llm, "with_structured_output"):
-        return _NonStreamingStructuredLLM(llm)
+        return _NonStreamingStructuredLLM(llm, reasoning)
     try:
-        return llm.bind(**_extraction_call_kwargs(llm))
+        return llm.bind(**_extraction_call_kwargs(llm, reasoning))
     except (AttributeError, TypeError):
         return llm
+
+
+def _is_reasoning_mandatory_error(error: BaseException) -> bool:
+    """Whether ``error`` is OpenRouter rejecting a disabled reasoning override.
+
+    ``openai/gpt-oss-120b`` mandates reasoning and answers HTTP 400
+    "Reasoning is mandatory for this endpoint and cannot be disabled." when the
+    extraction call sends ``{"enabled": False}``. That is terminal (retrying the
+    same body can never succeed), so the caller falls back to effort ``low``
+    once instead of looping on ``not_ready``.
+    """
+    text = str(error).lower()
+    return "reasoning is mandatory" in text and "cannot be disabled" in text
 
 
 def _is_timeout_error(error: BaseException) -> bool:
@@ -4572,12 +4597,32 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             # turned off: the model defaults to effort ``high``, and hidden
             # reasoning tokens dominated the latency while the extraction only
             # needs the final JSON.
-            result = await asyncio.wait_for(
-                StructuredLLM().run(
-                    full_prompt, _without_streaming(llm), output_model
-                ),
-                timeout=call_timeout,
-            )
+            try:
+                result = await asyncio.wait_for(
+                    StructuredLLM().run(
+                        full_prompt, _without_streaming(llm), output_model
+                    ),
+                    timeout=call_timeout,
+                )
+            except StructuredLLMError as first_error:
+                # Some endpoints (openai/gpt-oss-120b) MANDATE reasoning and
+                # reject ``{"enabled": False}`` with HTTP 400. Retry the SAME
+                # structured call ONCE with the smallest accepted effort; any
+                # other error is left to the outer handler unchanged.
+                if not _is_reasoning_mandatory_error(first_error):
+                    raise
+                log.warning(
+                    "[GraphRAG] Reasoning cannot be disabled for this model; "
+                    f"retrying with effort=low: {first_error}"
+                )
+                result = await asyncio.wait_for(
+                    StructuredLLM().run(
+                        full_prompt,
+                        _without_streaming(llm, EXTRACTION_REASONING_FALLBACK),
+                        output_model,
+                    ),
+                    timeout=call_timeout,
+                )
             model = result.model
             if hasattr(model, "model_dump"):
                 data = model.model_dump()
@@ -4620,6 +4665,19 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 }
             return {"status": "done", "concepts": concepts, "relations": relations}
         except StructuredLLMError as e:
+            if _is_reasoning_mandatory_error(e):
+                # The effort=low fallback also failed (or the first error
+                # reached here without a retry): this is terminal, never
+                # ``not_ready`` — retrying the same body can never succeed and
+                # would burn the phase's whole not-ready budget (~60 calls).
+                log.error(
+                    "[GraphRAG] Reasoning cannot be disabled for this model "
+                    f"and the effort=low fallback also failed: {e}"
+                )
+                return {
+                    "status": "error",
+                    "reason": f"reasoning cannot be disabled for this model: {e}",
+                }
             raw = e.raw_text or ""
             if not raw.strip():
                 # No model text at all: the native client failed before
