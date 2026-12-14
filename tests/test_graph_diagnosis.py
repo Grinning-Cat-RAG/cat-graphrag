@@ -7,7 +7,7 @@ patched in memory. Covers:
 - ``_peek_generation``: read-only, stored generation returned, missing Epoch -> ``"v1"``;
 - ``diagnose_source``: counts/flags for chunk points, Document nodes, missing embeddings, dangling
   MENTIONS/RELATED_TO/SIMILAR_TO, duplicate/orphan entities, Collection/BELONGS_TO, index presence/dimensions and
-  generation match, including the empty-graph case;
+  generation match (including a fresh handler with ``_generation is None``), including the empty-graph case;
 - ``diagnose_source_points``: Finding-shaped dicts for text points, no ``get_all_tenant_points`` call;
 - both phase ``diagnose`` maps: the spaCy phase owns the shared codes plus its own ``graph.empty_extraction``; the
   concept phase owns only its own ``graph.empty_extraction`` and ``graph.relation_dangling``;
@@ -176,7 +176,8 @@ if __name__ == "__main__":
         handler = gf.make_handler(handler_mod, "tenant1", enable_entity_extraction=False)
         handler.agent_id = "tenant1"
         handler._generation = generation
-        handler._names = handler._versioned_names(generation)
+        if generation is not None:
+            handler._names = handler._versioned_names(generation)
         handler._embedder = embedder
 
         async def noop():
@@ -360,6 +361,25 @@ if __name__ == "__main__":
         ]
         assert len(tenant_queries) == 2
         assert all(p == {"tenant_id": "tenant1"} for p in tenant_queries)
+
+    async def test_diagnose_source_fresh_handler_no_epoch_mismatch():
+        state = make_state(stored_generation="v2")
+        handler, session = make_diagnosis_handler(state, generation=None)
+        assert handler._generation is None
+        diag = await handler.diagnose_source(
+            "doc.txt", "declarative", None, "graph_spacy_extraction", 1024,
+        )
+        assert diag["stored_generation"] == "v2"
+        assert diag["handler_generation"] == "v2"
+        assert diag["generation_matches"] is True
+        assert session.write_queries == []
+
+        cat = FakeCat(handler, embedder_size=1024)
+        source = IngestionSource("tenant1", None, "doc.txt")
+        phase_diag = await with_row(
+            {}, lambda: phases_mod.GraphSpacyPhase().diagnose(source, cat)
+        )
+        assert "graph.epoch_mismatch" not in {f.code for f in phase_diag.findings}
 
     async def test_diagnose_source_missing_indexes():
         state = make_state(document_index_dimensions=None, entity_index_dimensions=None)

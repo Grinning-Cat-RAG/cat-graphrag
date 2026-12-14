@@ -3946,6 +3946,10 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         """
         await self._ensure_connected()
         stored_gen = await self._peek_generation()
+        # A fresh doctor process never calls ``initialize``, so the in-memory
+        # generation is still None: treat it as the stored generation instead
+        # of reporting a false epoch mismatch (no Neo4j write).
+        handler_gen = self._generation if self._generation is not None else stored_gen
         names = self._versioned_names(stored_gen)
         embedding_prop = names["embedding_prop"]
         entity_embedding_prop = names["entity_embedding_prop"]
@@ -4111,8 +4115,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             "phase_id": phase_id,
             "embedder_size": embedder_size,
             "stored_generation": stored_gen,
-            "handler_generation": self._generation,
-            "generation_matches": stored_gen == self._generation,
+            "handler_generation": handler_gen,
+            "generation_matches": stored_gen == handler_gen,
             "chunk_points": chunk_points,
             "documents": documents,
             "documents_without_embedding": documents_without_embedding,
@@ -4146,8 +4150,10 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         ids and oversized text. Uses read-only Cypher only, bounded by the
         source; never calls ``get_all_tenant_points``, never writes and never
         creates the Epoch. The expected post-split document count is not
-        derivable from the graph alone, so ``embedding.text_points_count_mismatch``
-        is left to the core phase.
+        derivable from the graph alone, and the core phase skips its own point
+        checks when a provider is present, so
+        ``embedding.text_points_count_mismatch`` is not emitted on this
+        provider path.
         """
         await self._ensure_connected()
         stored_gen = await self._peek_generation()
