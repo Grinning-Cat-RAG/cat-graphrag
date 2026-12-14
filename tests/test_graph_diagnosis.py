@@ -6,12 +6,14 @@ patched in memory. Covers:
 
 - ``_peek_generation``: read-only, stored generation returned, missing Epoch -> ``"v1"``;
 - ``diagnose_source``: counts/flags for chunk points, Document nodes, missing embeddings, dangling
-  MENTIONS/RELATED_TO/SIMILAR_TO, Collection/BELONGS_TO, index presence/dimensions and generation match;
+  MENTIONS/RELATED_TO/SIMILAR_TO, duplicate/orphan entities, Collection/BELONGS_TO, index presence/dimensions and
+  generation match, including the empty-graph case;
 - ``diagnose_source_points``: Finding-shaped dicts for text points, no ``get_all_tenant_points`` call;
 - both phase ``diagnose`` maps: the spaCy phase owns the shared codes plus its own ``graph.empty_extraction``; the
   concept phase owns only its own ``graph.empty_extraction`` and ``graph.relation_dangling``;
 - inactive backend -> ``skipped`` with ``_INACTIVE``; exception -> ``status="failed"`` with ``diagnostic.crashed``;
-- the fake write detector rejects a ``MERGE`` query (red/green proof via ``--red-proof``).
+- the fake write detector rejects any ``MERGE``/``CREATE``/``SET`` (and ``DELETE``/``DROP``/``REMOVE``) query
+  (red/green proof via ``--red-proof``).
 
 Run from the host venv with the core checkout on ``PYTHONPATH``:
 
@@ -36,6 +38,14 @@ if __name__ == "__main__":
     from cat.rabbit_hole.phases import IngestionSource
 
     WRITE_RE = re.compile(r"\b(MERGE|SET|CREATE|DELETE|DROP|REMOVE)\b", re.IGNORECASE)
+    WRITE_SAMPLES = [
+        ("MERGE", "MERGE (e:Epoch {tenant_id: $tenant_id}) ON CREATE SET e.generation = 'v1'"),
+        ("CREATE", "CREATE (e:Epoch {tenant_id: $tenant_id})"),
+        ("SET", "MATCH (e:Epoch {tenant_id: $tenant_id}) SET e.generation = 'v1'"),
+        ("DELETE", "MATCH (e:Epoch {tenant_id: $tenant_id}) DELETE e"),
+        ("DROP", "DROP INDEX document_embeddings_v1"),
+        ("REMOVE", "MATCH (e:Epoch {tenant_id: $tenant_id}) REMOVE e.generation"),
+    ]
 
     class FakeResult:
         def __init__(self, records):
@@ -269,6 +279,36 @@ if __name__ == "__main__":
         assert source_queries
         assert all(p["source_frag"] == '"source": "doc.txt"' for p in source_queries)
         assert all("chat_frag" not in p for p in source_queries)
+
+    async def test_diagnose_source_empty_graph():
+        state = make_state(
+            chunk_points=0,
+            documents=0,
+            linked=0,
+            collection_present=True,
+            document_index_dimensions=1024,
+            entity_index_dimensions=1024,
+        )
+        handler, session = make_diagnosis_handler(state)
+        diag = await handler.diagnose_source(
+            "doc.txt", "declarative", None, "graph_spacy_extraction", 1024,
+        )
+        assert diag["chunk_points"] == 0
+        assert diag["documents"] == 0
+        assert diag["duplicate_entities"] == 0
+        assert diag["orphan_entities"] == 0
+        assert diag["belongs_to_present"] is True
+        assert diag["belongs_to_missing"] == 0
+        assert session.write_queries == []
+        tenant_queries = [
+            (q, p) for q, p in session.queries
+            if "toLower(trim(e.name))" in q or "NOT (e)<-[:MENTIONS]-()" in q
+        ]
+        assert len(tenant_queries) == 2
+        assert all(p == {"tenant_id": "tenant1"} for _, p in tenant_queries)
+        assert all(
+            not WRITE_RE.search(q) for q, _ in tenant_queries
+        ), tenant_queries
 
     async def test_diagnose_source_flags():
         state = make_state(
@@ -614,6 +654,31 @@ if __name__ == "__main__":
         assert by_code["graph.orphan_entity"].severity == "warning"
         assert by_code["graph.orphan_entity"].count == 2
 
+    async def test_spacy_phase_empty_graph_is_ok():
+        handler = gf.make_handler(handler_mod, "tenant1", enable_entity_extraction=False)
+        data = make_spacy_data(
+            chunk_points=0,
+            documents=0,
+            documents_without_embedding=0,
+            entities_without_embedding=0,
+            mentions_dangling=0,
+            related_to_dangling=0,
+            similar_to_dangling=0,
+            duplicate_entities=0,
+            orphan_entities=0,
+            belongs_to_missing=0,
+        )
+
+        async def fake_diagnose(*args, **kwargs):
+            return data
+
+        handler.diagnose_source = fake_diagnose
+        cat = FakeCat(handler, embedder_size=4)
+        source = IngestionSource("tenant1", None, "doc.txt")
+        diag = await with_row({}, lambda: phases_mod.GraphSpacyPhase().diagnose(source, cat))
+        assert diag.status == "ok", diag
+        assert diag.findings == ()
+
     async def test_concept_phase_diagnose_maps_own_codes():
         handler = gf.make_handler(handler_mod, "tenant1", enable_entity_extraction=False)
         calls = []
@@ -709,23 +774,21 @@ if __name__ == "__main__":
         assert diag.findings == ()
 
     # ── write detector red/green proof ──────────────────────────────────────
-    async def test_write_detector_rejects_merge():
+    async def test_write_detector_rejects_writes():
         session = DiagnosisSession(make_state())
         await session.run(
             "MATCH (e:Epoch {tenant_id: $tenant_id}) RETURN e.generation AS gen",
             tenant_id="t",
         )
         assert session.write_queries == []
-        try:
-            await session.run(
-                "MERGE (e:Epoch {tenant_id: $tenant_id}) ON CREATE SET e.generation = 'v1'",
-                tenant_id="t",
-            )
-        except AssertionError as exc:
-            assert "write query detected" in str(exc)
-            assert session.write_queries
-        else:
-            raise AssertionError("write detector did not reject MERGE")
+        for label, query in WRITE_SAMPLES:
+            try:
+                await session.run(query, tenant_id="t")
+            except AssertionError as exc:
+                assert "write query detected" in str(exc), (label, exc)
+            else:
+                raise AssertionError(f"write detector did not reject {label}: {query}")
+        assert len(session.write_queries) == len(WRITE_SAMPLES)
 
     TESTS = [
         v for k, v in dict(globals()).items()
@@ -751,15 +814,15 @@ if __name__ == "__main__":
             "MATCH (e:Epoch {tenant_id: $tenant_id}) RETURN e.generation AS gen",
             tenant_id="t",
         )
-        try:
-            await session.run(
-                "MERGE (e:Epoch {tenant_id: $tenant_id}) ON CREATE SET e.generation = 'v1'",
-                tenant_id="t",
-            )
-        except AssertionError as exc:
-            print(f"ok: read query accepted; write detector rejected MERGE: {exc}")
-            return 0
-        raise AssertionError("write detector did not reject MERGE")
+        print("ok: read query accepted")
+        for label, query in WRITE_SAMPLES:
+            try:
+                await session.run(query, tenant_id="t")
+            except AssertionError as exc:
+                print(f"ok: write detector rejected {label}: {exc}")
+            else:
+                raise AssertionError(f"write detector did not reject {label}: {query}")
+        return 0
 
     if "--red-proof" in sys.argv:
         sys.exit(asyncio.run(red_proof()))

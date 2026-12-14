@@ -145,7 +145,7 @@ Finding codes:
 - `graph.collection_missing` — the `Collection` node or a `BELONGS_TO` edge is absent
 - `graph.document_count_mismatch` — the `Document` count differs from the chunk points
 
-Diagnostics are read-only: they never write to Neo4j and never create the `Epoch`. The generation probe `_peek_generation` runs a `MATCH`-only query (no `MERGE`, `SET` or `CREATE`) and returns `"v1"` when no `Epoch` node exists.
+Diagnostics are read-only: they never write to Neo4j and never create the `Epoch`. The generation probe `_peek_generation` runs a `MATCH`-only query (no `MERGE`, `SET` or `CREATE`) and returns `"v1"` when no `Epoch` node exists. The `graph.duplicate_entities` and `graph.orphan_entity` checks are tenant-wide: they count across the whole tenant, not only the diagnosed source.
 
 ### Concept and relation extraction (agent-level LLM)
 
