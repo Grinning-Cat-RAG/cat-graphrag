@@ -217,6 +217,26 @@ class GraphSpacyPhase(_GraphPhase):
                 ),
                 count=mentions_dangling,
             ))
+        duplicate_entities = int(data.get("duplicate_entities") or 0)
+        if duplicate_entities:
+            findings.append(Finding(
+                code="graph.duplicate_entities", severity="warning",
+                detail=(
+                    f"{duplicate_entities} duplicate entity name group(s) in the tenant "
+                    f"for the source {source.name}"
+                ),
+                count=duplicate_entities,
+            ))
+        orphan_entities = int(data.get("orphan_entities") or 0)
+        if orphan_entities:
+            findings.append(Finding(
+                code="graph.orphan_entity", severity="warning",
+                detail=(
+                    f"{orphan_entities} Entity nodes have no incoming MENTIONS "
+                    f"in the tenant for the source {source.name}"
+                ),
+                count=orphan_entities,
+            ))
         missing_indexes: list[str] = []
         if not data.get("document_index_present"):
             missing_indexes.append(str(data.get("document_index_name") or "document vector index"))

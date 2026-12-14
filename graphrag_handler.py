@@ -3938,9 +3938,10 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
 
         Counts the source's chunk points and Document nodes, the documents and
         entities missing the current-generation embedding, the tenant-mismatched
-        MENTIONS/RELATED_TO/SIMILAR_TO edges, the Collection/BELONGS_TO presence,
-        the document/entity vector index presence and dimensions, and the stored
-        vs handler generation. Every query is parameterized and bounded by the
+        MENTIONS/RELATED_TO/SIMILAR_TO edges, the duplicate entity names and
+        orphan entities of the tenant, the Collection/BELONGS_TO presence, the
+        document/entity vector index presence and dimensions, and the stored vs
+        handler generation. Every query is parameterized and bounded by the
         source/tenant; nothing is written and the Epoch is never created.
         """
         await self._ensure_connected()
@@ -4071,6 +4072,35 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             similar_record = await similar_result.single()
             similar_to_dangling = int(similar_record["count"]) if similar_record else 0
 
+            duplicate_result = await session.run(
+                cast(
+                    LiteralString,
+                    """
+                    MATCH (e:Entity {tenant_id: $tenant_id})
+                    WITH toLower(trim(e.name)) AS normalized, count(e) AS entities
+                    WHERE entities > 1
+                    RETURN count(*) AS count
+                    """,
+                ),
+                tenant_id=self.agent_id,
+            )
+            duplicate_record = await duplicate_result.single()
+            duplicate_entities = int(duplicate_record["count"]) if duplicate_record else 0
+
+            orphan_result = await session.run(
+                cast(
+                    LiteralString,
+                    """
+                    MATCH (e:Entity {tenant_id: $tenant_id})
+                    WHERE NOT (e)<-[:MENTIONS]-()
+                    RETURN count(e) AS count
+                    """,
+                ),
+                tenant_id=self.agent_id,
+            )
+            orphan_record = await orphan_result.single()
+            orphan_entities = int(orphan_record["count"]) if orphan_record else 0
+
             document_index_dims = await self._get_index_dimensions(session, names["index"])
             entity_index_dims = await self._get_index_dimensions(session, names["entity_index"])
 
@@ -4090,6 +4120,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             "mentions_dangling": mentions_dangling,
             "related_to_dangling": related_to_dangling,
             "similar_to_dangling": similar_to_dangling,
+            "duplicate_entities": duplicate_entities,
+            "orphan_entities": orphan_entities,
             "collection_present": collection_present,
             "belongs_to_present": belongs_to_present,
             "belongs_to_missing": belongs_to_missing,

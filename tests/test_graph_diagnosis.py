@@ -97,6 +97,10 @@ if __name__ == "__main__":
                 return FakeResult([{"count": s.get("related_to_dangling", 0)}])
             if "SIMILAR_TO_" in q:
                 return FakeResult([{"count": s.get("similar_to_dangling", 0)}])
+            if "toLower(trim(e.name))" in q:
+                return FakeResult([{"count": s.get("duplicate_entities", 0)}])
+            if "NOT (e)<-[:MENTIONS]-()" in q:
+                return FakeResult([{"count": s.get("orphan_entities", 0)}])
             if "SHOW INDEXES" in q:
                 gen = s.get("stored_generation") or "v1"
                 records = []
@@ -148,6 +152,8 @@ if __name__ == "__main__":
             "mentions_dangling": 0,
             "related_to_dangling": 0,
             "similar_to_dangling": 0,
+            "duplicate_entities": 0,
+            "orphan_entities": 0,
             "document_index_dimensions": 1024,
             "entity_index_dimensions": 1024,
             "collection_embedder_config": ("fake", 1024),
@@ -180,6 +186,8 @@ if __name__ == "__main__":
             "mentions_dangling": 0,
             "related_to_dangling": 0,
             "similar_to_dangling": 0,
+            "duplicate_entities": 0,
+            "orphan_entities": 0,
             "collection_present": True,
             "belongs_to_present": True,
             "belongs_to_missing": 0,
@@ -244,6 +252,8 @@ if __name__ == "__main__":
         assert diag["mentions_dangling"] == 0
         assert diag["related_to_dangling"] == 0
         assert diag["similar_to_dangling"] == 0
+        assert diag["duplicate_entities"] == 0
+        assert diag["orphan_entities"] == 0
         assert diag["collection_present"] is True
         assert diag["belongs_to_present"] is True
         assert diag["belongs_to_missing"] == 0
@@ -271,6 +281,8 @@ if __name__ == "__main__":
             mentions_dangling=1,
             related_to_dangling=2,
             similar_to_dangling=3,
+            duplicate_entities=1,
+            orphan_entities=2,
             collection_present=False,
             document_index_dimensions=2367,
             entity_index_dimensions=None,
@@ -286,6 +298,8 @@ if __name__ == "__main__":
         assert diag["mentions_dangling"] == 1
         assert diag["related_to_dangling"] == 2
         assert diag["similar_to_dangling"] == 3
+        assert diag["duplicate_entities"] == 1
+        assert diag["orphan_entities"] == 2
         assert diag["collection_present"] is False
         assert diag["belongs_to_present"] is False
         assert diag["belongs_to_missing"] == 1
@@ -300,6 +314,12 @@ if __name__ == "__main__":
         source_queries = [params for q, params in session.queries if "source_frag" in params]
         assert source_queries
         assert all(p.get("chat_frag") == '"chat_id": "chat-1"' for p in source_queries)
+        tenant_queries = [
+            params for q, params in session.queries
+            if "toLower(trim(e.name))" in q or "NOT (e)<-[:MENTIONS]-()" in q
+        ]
+        assert len(tenant_queries) == 2
+        assert all(p == {"tenant_id": "tenant1"} for p in tenant_queries)
 
     async def test_diagnose_source_missing_indexes():
         state = make_state(document_index_dimensions=None, entity_index_dimensions=None)
@@ -574,6 +594,25 @@ if __name__ == "__main__":
         diag = await with_row(row, lambda: phases_mod.GraphSpacyPhase().diagnose(source, cat))
         assert diag.status == "ok", diag
         assert diag.findings == ()
+
+    async def test_spacy_phase_maps_duplicate_and_orphan_entities():
+        handler = gf.make_handler(handler_mod, "tenant1", enable_entity_extraction=False)
+        data = make_spacy_data(duplicate_entities=1, orphan_entities=2)
+
+        async def fake_diagnose(*args, **kwargs):
+            return data
+
+        handler.diagnose_source = fake_diagnose
+        cat = FakeCat(handler, embedder_size=4)
+        source = IngestionSource("tenant1", None, "doc.txt")
+        diag = await with_row({}, lambda: phases_mod.GraphSpacyPhase().diagnose(source, cat))
+        assert diag.status == "findings", diag
+        by_code = {f.code: f for f in diag.findings}
+        assert set(by_code) == {"graph.duplicate_entities", "graph.orphan_entity"}
+        assert by_code["graph.duplicate_entities"].severity == "warning"
+        assert by_code["graph.duplicate_entities"].count == 1
+        assert by_code["graph.orphan_entity"].severity == "warning"
+        assert by_code["graph.orphan_entity"].count == 2
 
     async def test_concept_phase_diagnose_maps_own_codes():
         handler = gf.make_handler(handler_mod, "tenant1", enable_entity_extraction=False)

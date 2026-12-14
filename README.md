@@ -136,6 +136,8 @@ Finding codes:
 - `graph.document_embedding_missing` — a `Document` lacks the current-generation embedding
 - `graph.entity_embedding_missing` — an `Entity` lacks the current-generation embedding
 - `graph.mentions_dangling` — a `MENTIONS` edge crosses the tenant boundary
+- `graph.duplicate_entities` — more than one `Entity` shares the same `toLower(trim(name))` in the tenant
+- `graph.orphan_entity` — an `Entity` has no incoming `MENTIONS` in the tenant
 - `graph.relation_dangling` — a `RELATED_TO` or `SIMILAR_TO` edge crosses the tenant boundary
 - `graph.index_missing` — the document or entity vector index is absent
 - `graph.index_dim_mismatch` — an index dimension differs from the embedder size
