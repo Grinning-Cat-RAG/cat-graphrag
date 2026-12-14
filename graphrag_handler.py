@@ -337,6 +337,11 @@ def _stored_metadata(raw: Any) -> Dict:
     return {k: v for k, v in raw.items() if k != "tenant_id"}
 
 
+def _diagnose_default_tokenizer(text: str) -> int:
+    """Conservative character-based token estimate used when the embedder exposes no tokenizer."""
+    return max(1, len(text) // 3)
+
+
 def _merge_entity_metadata(existing_raw: Optional[str], incoming: Dict) -> Dict:
     """Merge incoming entity metadata into existing (JSON-string) metadata.
 
@@ -3897,6 +3902,358 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             result = await session.run(cast(LiteralString, query), **params)
             record = await result.single()
             return record["count"] if record else 0
+
+    def _diagnose_source_filter(
+        self, source: str, chat_id: str | None, *, text_points: bool = False
+    ) -> Tuple[List[str], Dict[str, Any]]:
+        """The WHERE clauses and params that bound a diagnostic query to one source."""
+        clauses = [
+            "d.metadata CONTAINS $source_frag",
+            "NOT d.metadata CONTAINS $card_frag",
+        ]
+        params: Dict[str, Any] = {
+            "tenant_id": self.agent_id,
+            "source_frag": f'"source": {json.dumps(source)}',
+            "card_frag": '"is_catalogue_card": true',
+        }
+        if chat_id:
+            clauses.append("d.metadata CONTAINS $chat_frag")
+            params["chat_frag"] = f'"chat_id": {json.dumps(chat_id)}'
+        if text_points:
+            clauses.append("NOT d.metadata CONTAINS $image_frag")
+            clauses.append("NOT d.metadata CONTAINS $segment_frag")
+            params["image_frag"] = '"image": true'
+            params["segment_frag"] = '"is_catalogue_card_segment": true'
+        return clauses, params
+
+    async def diagnose_source(
+        self,
+        source: str,
+        collection_name: str,
+        chat_id: str | None,
+        phase_id: str,
+        embedder_size: int,
+    ) -> dict:
+        """Read-only diagnostic of the graph artifacts of one source.
+
+        Counts the source's chunk points and Document nodes, the documents and
+        entities missing the current-generation embedding, the tenant-mismatched
+        MENTIONS/RELATED_TO/SIMILAR_TO edges, the Collection/BELONGS_TO presence,
+        the document/entity vector index presence and dimensions, and the stored
+        vs handler generation. Every query is parameterized and bounded by the
+        source/tenant; nothing is written and the Epoch is never created.
+        """
+        await self._ensure_connected()
+        stored_gen = await self._peek_generation()
+        names = self._versioned_names(stored_gen)
+        embedding_prop = names["embedding_prop"]
+        entity_embedding_prop = names["entity_embedding_prop"]
+        relation = names["relation"]
+
+        clauses, params = self._diagnose_source_filter(source, chat_id)
+        where = " AND ".join(clauses)
+
+        chunk_points = await self.count_source_chunk_points(collection_name, source, chat_id)
+
+        async with self._get_session() as session:
+            collection_result = await session.run(
+                cast(
+                    LiteralString,
+                    "MATCH (c:Collection {name: $collection_name, tenant_id: $tenant_id}) "
+                    "RETURN count(c) > 0 AS present",
+                ),
+                collection_name=collection_name,
+                tenant_id=self.agent_id,
+            )
+            collection_record = await collection_result.single()
+            collection_present = bool(collection_record["present"]) if collection_record else False
+
+            docs_result = await session.run(
+                cast(
+                    LiteralString,
+                    f"""
+                    MATCH (d:Document {{tenant_id: $tenant_id}})
+                    WHERE {where}
+                    OPTIONAL MATCH (d)-[:BELONGS_TO]->(c:Collection {{name: $collection_name, tenant_id: $tenant_id}})
+                    RETURN count(DISTINCT d) AS documents,
+                           count(DISTINCT CASE WHEN c IS NOT NULL THEN d END) AS linked
+                    """,
+                ),
+                collection_name=collection_name,
+                **params,
+            )
+            docs_record = await docs_result.single()
+            documents = int(docs_record["documents"]) if docs_record else 0
+            linked = int(docs_record["linked"]) if docs_record else 0
+            belongs_to_missing = max(0, documents - linked)
+            belongs_to_present = belongs_to_missing == 0
+
+            missing_docs_result = await session.run(
+                cast(
+                    LiteralString,
+                    f"""
+                    MATCH (d:Document {{tenant_id: $tenant_id}})
+                    WHERE {where}
+                      AND (d.{embedding_prop} IS NULL OR size(d.{embedding_prop}) = 0)
+                    RETURN count(d) AS count
+                    """,
+                ),
+                **params,
+            )
+            missing_docs_record = await missing_docs_result.single()
+            documents_without_embedding = (
+                int(missing_docs_record["count"]) if missing_docs_record else 0
+            )
+
+            missing_entities_result = await session.run(
+                cast(
+                    LiteralString,
+                    f"""
+                    MATCH (d:Document {{tenant_id: $tenant_id}})-[:MENTIONS]->(e:Entity {{tenant_id: $tenant_id}})
+                    WHERE {where}
+                      AND (e.{entity_embedding_prop} IS NULL OR size(e.{entity_embedding_prop}) = 0)
+                    RETURN count(DISTINCT e) AS count
+                    """,
+                ),
+                **params,
+            )
+            missing_entities_record = await missing_entities_result.single()
+            entities_without_embedding = (
+                int(missing_entities_record["count"]) if missing_entities_record else 0
+            )
+
+            mentions_result = await session.run(
+                cast(
+                    LiteralString,
+                    f"""
+                    MATCH (d:Document {{tenant_id: $tenant_id}})-[:MENTIONS]->(e:Entity)
+                    WHERE {where}
+                      AND (e.tenant_id IS NULL OR e.tenant_id <> $tenant_id)
+                    RETURN count(*) AS count
+                    """,
+                ),
+                **params,
+            )
+            mentions_record = await mentions_result.single()
+            mentions_dangling = int(mentions_record["count"]) if mentions_record else 0
+
+            related_result = await session.run(
+                cast(
+                    LiteralString,
+                    f"""
+                    MATCH (d:Document {{tenant_id: $tenant_id}})-[:MENTIONS]->(e:Entity)
+                    WHERE {where}
+                    WITH DISTINCT e
+                    MATCH (e)-[r:RELATED_TO]-(other:Entity)
+                    WHERE e.tenant_id IS NULL OR e.tenant_id <> $tenant_id
+                       OR other.tenant_id IS NULL OR other.tenant_id <> $tenant_id
+                    RETURN count(DISTINCT r) AS count
+                    """,
+                ),
+                **params,
+            )
+            related_record = await related_result.single()
+            related_to_dangling = int(related_record["count"]) if related_record else 0
+
+            similar_result = await session.run(
+                cast(
+                    LiteralString,
+                    f"""
+                    MATCH (d:Document {{tenant_id: $tenant_id}})
+                    WHERE {where}
+                    MATCH (d)-[r:{relation}]-(other:Document)
+                    WHERE other.tenant_id IS NULL OR other.tenant_id <> $tenant_id
+                    RETURN count(DISTINCT r) AS count
+                    """,
+                ),
+                **params,
+            )
+            similar_record = await similar_result.single()
+            similar_to_dangling = int(similar_record["count"]) if similar_record else 0
+
+            document_index_dims = await self._get_index_dimensions(session, names["index"])
+            entity_index_dims = await self._get_index_dimensions(session, names["entity_index"])
+
+        return {
+            "source": source,
+            "collection_name": collection_name,
+            "chat_id": chat_id,
+            "phase_id": phase_id,
+            "embedder_size": embedder_size,
+            "stored_generation": stored_gen,
+            "handler_generation": self._generation,
+            "generation_matches": stored_gen == self._generation,
+            "chunk_points": chunk_points,
+            "documents": documents,
+            "documents_without_embedding": documents_without_embedding,
+            "entities_without_embedding": entities_without_embedding,
+            "mentions_dangling": mentions_dangling,
+            "related_to_dangling": related_to_dangling,
+            "similar_to_dangling": similar_to_dangling,
+            "collection_present": collection_present,
+            "belongs_to_present": belongs_to_present,
+            "belongs_to_missing": belongs_to_missing,
+            "document_index_present": document_index_dims is not None,
+            "document_index_dimensions": document_index_dims,
+            "entity_index_present": entity_index_dims is not None,
+            "entity_index_dimensions": entity_index_dims,
+            "document_index_name": names["index"],
+            "entity_index_name": names["entity_index"],
+        }
+
+    async def diagnose_source_points(
+        self,
+        collection_name: str,
+        source: str,
+        chat_id: str | None,
+    ) -> list[dict]:
+        """Read-only diagnostic of the text points of one source.
+
+        Returns Finding-shaped dicts for the source's text points: missing
+        points, missing/invalid vectors, dimension mismatch, duplicate point
+        ids and oversized text. Uses read-only Cypher only, bounded by the
+        source; never calls ``get_all_tenant_points``, never writes and never
+        creates the Epoch. The expected post-split document count is not
+        derivable from the graph alone, so ``embedding.text_points_count_mismatch``
+        is left to the core phase.
+        """
+        await self._ensure_connected()
+        stored_gen = await self._peek_generation()
+        names = self._versioned_names(stored_gen)
+        embedding_prop = names["embedding_prop"]
+
+        clauses, params = self._diagnose_source_filter(source, chat_id, text_points=True)
+        where = " AND ".join(clauses)
+
+        try:
+            from cat.rabbit_hole.diagnosis import DOCTOR_MAX_POINTS
+        except Exception:  # noqa: BLE001 - old core without the diagnosis module
+            DOCTOR_MAX_POINTS = 5000
+
+        query = f"""
+        MATCH (d:Document {{tenant_id: $tenant_id}})
+        WHERE {where}
+        RETURN d.id AS id, d.content AS content, d.metadata AS metadata,
+               d.{embedding_prop} AS embedding
+        LIMIT $limit
+        """
+        params["limit"] = DOCTOR_MAX_POINTS
+
+        async with self._get_session() as session:
+            stored_config = await self._get_collection_embedder_config(session, collection_name)
+            expected_size = stored_config[1] if stored_config else None
+            if expected_size is None:
+                expected_size = await self._get_index_dimensions(session, names["index"])
+            result = await session.run(cast(LiteralString, query), **params)
+            rows = await result.data()
+
+        findings: list[dict] = []
+        if not rows:
+            findings.append({
+                "code": "embedding.points_missing",
+                "severity": "error",
+                "detail": f"No chunk points stored for the source {source}",
+            })
+            return findings
+
+        missing = 0
+        dim_mismatch = 0
+        invalid = 0
+        for row in rows:
+            vector = row.get("embedding")
+            if not vector:
+                missing += 1
+                continue
+            if isinstance(vector, (list, tuple)):
+                if expected_size is not None and len(vector) != expected_size:
+                    dim_mismatch += 1
+                if all(v == 0 for v in vector) or any(
+                    isinstance(v, float) and (math.isnan(v) or math.isinf(v)) for v in vector
+                ):
+                    invalid += 1
+            else:
+                invalid += 1
+
+        if missing:
+            findings.append({
+                "code": "embedding.vector_missing",
+                "severity": "error",
+                "detail": f"{missing} points have no vector for the source {source}",
+                "count": missing,
+                "expected": len(rows),
+            })
+        if dim_mismatch and expected_size is not None:
+            findings.append({
+                "code": "embedding.vector_dim_mismatch",
+                "severity": "error",
+                "detail": (
+                    f"{dim_mismatch} points have a vector dimension different from "
+                    f"{expected_size} for the source {source}"
+                ),
+                "count": dim_mismatch,
+                "expected": expected_size,
+            })
+        if invalid:
+            findings.append({
+                "code": "embedding.vector_invalid",
+                "severity": "error",
+                "detail": f"{invalid} points have an invalid vector for the source {source}",
+                "count": invalid,
+                "expected": len(rows),
+            })
+
+        ids = [row.get("id") for row in rows]
+        duplicates = len(ids) - len(set(ids))
+        if duplicates:
+            findings.append({
+                "code": "embedding.duplicate_point_ids",
+                "severity": "error",
+                "detail": f"{duplicates} duplicate point ids for the source {source}",
+                "count": duplicates,
+                "expected": len(ids),
+            })
+
+        budget = (
+            getattr(self._embedder, "max_input_tokens", None)
+            if self._embedder is not None
+            else None
+        )
+        if budget is None:
+            try:
+                from cat.env import get_env_bool
+                from cat.rabbit_hole.split import embedder_token_budget
+
+                if get_env_bool("CAT_INGESTION_SPLIT_OVERSIZED"):
+                    budget = embedder_token_budget()
+            except Exception:  # noqa: BLE001 - old core without the split helpers
+                budget = None
+        if budget is not None:
+            tokenizer = (
+                getattr(self._embedder, "_estimate_tokens", None)
+                if self._embedder is not None
+                else None
+            )
+            if tokenizer is None:
+                try:
+                    from cat.rabbit_hole.split import default_tokenizer
+
+                    tokenizer = default_tokenizer
+                except Exception:  # noqa: BLE001 - old core without the split helpers
+                    tokenizer = _diagnose_default_tokenizer
+            over = sum(
+                1 for row in rows
+                if tokenizer(str(row.get("content") or "")) > budget
+            )
+            if over:
+                findings.append({
+                    "code": "embedding.chunk_over_budget",
+                    "severity": "warning",
+                    "detail": f"{over} points exceed the token budget {budget} for the source {source}",
+                    "count": over,
+                    "expected": budget,
+                })
+
+        return findings
 
     # ========== SEARCH METHODS ==========
 
