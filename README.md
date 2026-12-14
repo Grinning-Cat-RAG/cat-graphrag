@@ -125,6 +125,26 @@ Outcomes: `done` (the spaCy phase reports `processed` = entities + relations, or
 
 **Sources are scoped by name AND chat**: a file with the same name in the knowledge base and in a chat are two sources. The points read by the phases, their background tasks and the purge are limited to the collection (declarative / episodic) and the chat of the source. The `source_files` provenance of the `RELATED_TO` relations is scoped too: the name for a knowledge base file, `chat:<chat_id>:<name>` for a chat file. Every deletion strips only its own scope: a source deleted, a chat destroyed (all its keys), a whole collection deleted (the knowledge base keys, or all the chat keys). Relations written by an earlier version for a chat file carry the name alone, as if they came from the knowledge base: on upgrade, run `--graph` (maintenance CLI) on the agents with files uploaded in chats, which rebuilds them scoped. Deleting another collection (e.g. `procedural`, at every plugin toggle) strips no provenance.
 
+### Graph diagnostics
+
+Each graph phase diagnoses the artifacts it produces through its `diagnose` method, called by the core's read-only doctor mode. `GraphSpacyPhase.diagnose` owns the shared graph checks plus its own `graph.empty_extraction`; `GraphConceptPhase.diagnose` owns only its own `graph.empty_extraction` and `graph.relation_dangling`, so the shared checks are never reported twice.
+
+Finding codes:
+
+- `graph.empty_extraction` — the phase's diary carries an `empty-extraction` warning
+- `graph.document_missing` — a chunk point has no `Document` node
+- `graph.document_embedding_missing` — a `Document` lacks the current-generation embedding
+- `graph.entity_embedding_missing` — an `Entity` lacks the current-generation embedding
+- `graph.mentions_dangling` — a `MENTIONS` edge crosses the tenant boundary
+- `graph.relation_dangling` — a `RELATED_TO` or `SIMILAR_TO` edge crosses the tenant boundary
+- `graph.index_missing` — the document or entity vector index is absent
+- `graph.index_dim_mismatch` — an index dimension differs from the embedder size
+- `graph.epoch_mismatch` — the stored `Epoch` generation differs from the handler generation
+- `graph.collection_missing` — the `Collection` node or a `BELONGS_TO` edge is absent
+- `graph.document_count_mismatch` — the `Document` count differs from the chunk points
+
+Diagnostics are read-only: they never write to Neo4j and never create the `Epoch`. The generation probe `_peek_generation` runs a `MATCH`-only query (no `MERGE`, `SET` or `CREATE`) and returns `"v1"` when no `Epoch` node exists.
+
 ### Concept and relation extraction (agent-level LLM)
 
 The LLM phase extracts `concept` nodes and typed `RELATED_TO` relations using the **agent's own LLM** (`cat.llm`, resolved per agent from that agent's saved `llm` configuration) — it is **not** a system-level service, so two agents can use different models and prompts.
