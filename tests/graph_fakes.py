@@ -322,17 +322,133 @@ class FakeGraphStore:
             store._drop_docs(ids)
             store._prune()
 
-        async def purge(source, collection_name, chat_id=None):
+        async def purge(source, collection_name, chat_id=None, phase=None):
             handler._drop_source_tasks(source, chat_id)
             store.purges.append((source, collection_name, chat_id))
             ids = store.scoped_doc_ids(source, collection_name, chat_id)
-            candidates = {e for d, e in store.mentions | store.provenance if d in ids}
-            store.mentions = {(d, e) for d, e in store.mentions if d not in ids}
-            store.provenance = {(d, e) for d, e in store.provenance if d not in ids}
-            store.similar -= ids
-            store._prune(candidates)
-            store._strip_related(key_of(source, chat_id))
+            key = key_of(source, chat_id)
+            if phase == "graph_llm_extraction":
+                candidates = {e for d, e in store.provenance if d in ids and e.startswith("C:")}
+                store.provenance = {
+                    (d, e) for d, e in store.provenance if not (d in ids and e.startswith("C:"))
+                }
+                store._prune(candidates)
+                for k in list(store.related):
+                    if k[2] == "DESCRIBES":
+                        store.related[k] = {x for x in store.related[k] if x != key}
+                        if not store.related[k]:
+                            del store.related[k]
+            elif phase == "graph_spacy_extraction":
+                candidates = {
+                    e for d, e in store.mentions | store.provenance
+                    if d in ids and not e.startswith("C:")
+                }
+                store.mentions = {
+                    (d, e) for d, e in store.mentions if not (d in ids and not e.startswith("C:"))
+                }
+                store.provenance = {
+                    (d, e) for d, e in store.provenance if not (d in ids and not e.startswith("C:"))
+                }
+                store.similar -= ids
+                store._prune(candidates)
+                for k in list(store.related):
+                    if k[2] != "DESCRIBES":
+                        store.related[k] = {x for x in store.related[k] if x != key}
+                        if not store.related[k]:
+                            del store.related[k]
+            else:
+                candidates = {e for d, e in store.mentions | store.provenance if d in ids}
+                store.mentions = {(d, e) for d, e in store.mentions if d not in ids}
+                store.provenance = {(d, e) for d, e in store.provenance if d not in ids}
+                store.similar -= ids
+                store._prune(candidates)
+                store._strip_related(key)
             return len(ids)
+
+        async def clone_source_graph(
+            donor_source, donor_collection, donor_chat_id,
+            source, collection_name, chat_id, phase, expected_hash,
+        ):
+            from cat.rabbit_hole.phases import ReuseStale
+
+            donor_ids = store.scoped_doc_ids(donor_source, donor_collection, donor_chat_id)
+            new_ids = store.scoped_doc_ids(source, collection_name, chat_id)
+            if not donor_ids:
+                raise ReuseStale(f"the graph donor {donor_source} has no documents")
+            if expected_hash is None:
+                return None
+            donor_hashes = {store.docs[d]["metadata"].get("hash") for d in donor_ids}
+            if donor_hashes != {expected_hash}:
+                raise ReuseStale(f"the graph donor {donor_source} no longer holds these bytes")
+            if not new_ids:
+                return None
+
+            def doc_key(doc_id):
+                doc = store.docs[doc_id]
+                meta = doc["metadata"]
+                return (doc["content"], meta.get("chunk_index"), meta.get("start_index"))
+
+            new_by_key = {}
+            new_by_content = {}
+            for d in new_ids:
+                new_by_key.setdefault(doc_key(d), []).append(d)
+                new_by_content.setdefault(store.docs[d]["content"], []).append(d)
+            used = set()
+            doc_map = {}
+            for d in donor_ids:
+                key = doc_key(d)
+                candidates = [i for i in new_by_key.get(key, []) if i not in used]
+                if not candidates:
+                    candidates = [i for i in new_by_content.get(store.docs[d]["content"], []) if i not in used]
+                if not candidates:
+                    raise ReuseStale(f"the graph donor {donor_source} does not match the documents of {source}")
+                chosen = candidates[0]
+                used.add(chosen)
+                doc_map[d] = chosen
+            if len(used) != len(new_ids):
+                raise ReuseStale(f"the graph donor {donor_source} does not match the documents of {source}")
+
+            donor_key = key_of(donor_source, donor_chat_id)
+            new_key = key_of(source, chat_id)
+            if store.fail_writes > 0:
+                store.fail_writes -= 1
+                raise RuntimeError("neo4j unavailable")
+            new_mentions = set()
+            new_provenance = set()
+            new_related = {}
+            new_similar = set(doc_map.values())
+            if phase == "graph_spacy_extraction":
+                for d, e in store.mentions:
+                    if d in doc_map and not e.startswith("C:"):
+                        new_mentions.add((doc_map[d], e))
+                for d, e in store.provenance:
+                    if d in doc_map and not e.startswith("C:"):
+                        new_provenance.add((doc_map[d], e))
+                for (s, t, typ), keys in store.related.items():
+                    if donor_key in keys and typ != "DESCRIBES":
+                        new_related.setdefault((s, t, typ), set()).add(new_key)
+            elif phase == "graph_llm_extraction":
+                for d, e in store.provenance:
+                    if d in doc_map and e.startswith("C:"):
+                        new_provenance.add((doc_map[d], e))
+                for (s, t, typ), keys in store.related.items():
+                    if donor_key in keys and typ == "DESCRIBES":
+                        new_related.setdefault((s, t, typ), set()).add(new_key)
+            else:
+                return None
+            store.mentions |= new_mentions
+            store.provenance |= new_provenance
+            for k, keys in new_related.items():
+                store.related.setdefault(k, set()).update(keys)
+            store.similar |= new_similar
+            for _, e in new_mentions | new_provenance:
+                store.entities.setdefault(e, {"tracked": True})
+            store.writes.append((f"clone source graph for '{source}'", len(new_mentions), len(new_related)))
+            processed = (
+                len(new_mentions) + len(new_related)
+                if phase == "graph_spacy_extraction" else len(new_related)
+            )
+            return {"processed": processed}
 
         async def concepts(source, stored_points, stray_cat=None, gen=None, llm=None):
             outcome = store.concept_outcomes.pop(0) if store.concept_outcomes else "done"
@@ -391,6 +507,7 @@ class FakeGraphStore:
         handler.delete_tenant_points = delete_tenant_points
         handler.delete_tenant_points_by_ids = delete_tenant_points_by_ids
         handler.purge_source_graph_artifacts = purge
+        handler.clone_source_graph = clone_source_graph
         handler._extract_concept_relations = concepts
 
         async def resolve_system_embedder():

@@ -1742,6 +1742,18 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         if source:
             self._pending_source_tasks.pop(self._source_key(source, chat_id), None)
 
+    async def _discard_source_tasks(self, source: Optional[str], chat_id: Optional[str] = None) -> None:
+        """Cancel and forget a source's pending graph tasks (its graph is being cloned, not extracted)."""
+        if not source:
+            return
+        tasks = self._pending_source_tasks.pop(self._source_key(source, chat_id), [])
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            self._pending_entity_tasks = [t for t in self._pending_entity_tasks if t not in tasks]
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def _gather_source_tasks(
         self, source: str, tasks: List[asyncio.Task], point_ids: Optional[set] = None
     ) -> Optional[Dict[str, List[Dict]]]:
@@ -1897,6 +1909,595 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
 
         outcome = await self._extract_concept_relations(source, points, stray_cat=cat)
         return outcome if isinstance(outcome, dict) else {"status": "done"}
+
+    # ========== CONTENT REUSE (phases.py copy) ==========
+
+    @staticmethod
+    def _document_identity(doc: Dict[str, Any]) -> Tuple[Any, Any, Any]:
+        """The content identity of a Document node: content and chunk position (source/chat excluded)."""
+        meta = _stored_metadata(doc.get("metadata"))
+        return (doc.get("content"), meta.get("chunk_index"), meta.get("start_index"))
+
+    @classmethod
+    def _map_donor_documents(
+        cls, donor_docs: List[Dict[str, Any]], new_docs: List[Dict[str, Any]]
+    ) -> Optional[Dict[str, str]]:
+        """Map each donor Document id to the new source's Document id with the same content and chunk position."""
+        new_by_key: Dict[Tuple[Any, Any, Any], List[str]] = {}
+        new_by_content: Dict[Any, List[str]] = {}
+        for doc in new_docs:
+            new_by_key.setdefault(cls._document_identity(doc), []).append(doc["id"])
+            new_by_content.setdefault(doc.get("content"), []).append(doc["id"])
+        used: set = set()
+        mapping: Dict[str, str] = {}
+        for doc in donor_docs:
+            key = cls._document_identity(doc)
+            candidates = [i for i in new_by_key.get(key, []) if i not in used]
+            if not candidates:
+                candidates = [i for i in new_by_content.get(doc.get("content"), []) if i not in used]
+            if not candidates:
+                return None
+            chosen = candidates[0]
+            used.add(chosen)
+            mapping[doc["id"]] = chosen
+        if len(used) != len(new_docs):
+            return None
+        return mapping
+
+    @staticmethod
+    def _map_similar_edges(
+        similar: List[Dict[str, Any]], doc_map: Dict[str, str]
+    ) -> List[Dict[str, Any]]:
+        """Rewrite the donor Document ids of the SIMILAR_TO edges to the new source's ids (deduplicated)."""
+        mapped: List[Dict[str, Any]] = []
+        seen: set = set()
+        for edge in similar:
+            a = doc_map.get(edge["doc_id"], edge["doc_id"])
+            b = doc_map.get(edge["other_id"], edge["other_id"])
+            if a == b or (a, b) in seen:
+                continue
+            seen.add((a, b))
+            mapped.append({"doc_id": a, "other_id": b, "score": edge.get("score")})
+        return mapped
+
+    async def _read_source_documents(
+        self, source: str, collection_name: str, chat_id: Optional[str]
+    ) -> List[Dict[str, Any]]:
+        """Read-only: the Document nodes of one source in its collection/chat."""
+        await self._ensure_connected()
+        params: Dict[str, Any] = {
+            "tenant_id": self.agent_id,
+            "collection_name": collection_name,
+            "source_frag": f'"source": {json.dumps(source)}',
+        }
+        chat_clause = ""
+        if chat_id:
+            chat_clause = "AND d.metadata CONTAINS $chat_frag"
+            params["chat_frag"] = f'"chat_id": {json.dumps(chat_id)}'
+        query = f"""
+            MATCH (c:Collection {{name: $collection_name, tenant_id: $tenant_id}})<-[:BELONGS_TO]-(d:Document)
+            WHERE d.tenant_id = $tenant_id
+              AND d.metadata CONTAINS $source_frag
+              {chat_clause}
+            RETURN d.id AS id, d.content AS content, d.metadata AS metadata
+        """
+        async with self._get_session() as session:
+            result = await session.run(cast(LiteralString, query), **params)
+            return [
+                {"id": record["id"], "content": record["content"], "metadata": record["metadata"]}
+                async for record in result
+            ]
+
+    async def _read_spacy_artifacts(
+        self,
+        doc_ids: List[str],
+        donor_key: str,
+        entity_embedding_prop: str,
+        relation: str,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Read-only: the spaCy-phase artifacts of the donor documents (untagged entities/edges)."""
+        await self._ensure_connected()
+        async with self._get_session() as session:
+            entities_result = await session.run(
+                cast(LiteralString, f"""
+                    MATCH (d:Document {{tenant_id: $tenant_id}})-[:MENTIONS|PROVENANCE]->(e:Entity {{tenant_id: $tenant_id}})
+                    WHERE d.id IN $doc_ids AND e.concept_gen IS NULL
+                    RETURN DISTINCT e.id AS id, e.name AS name, e.type AS type, e.types AS types,
+                           e.metadata AS metadata, e.{entity_embedding_prop} AS embedding
+                """),
+                tenant_id=self.agent_id,
+                doc_ids=doc_ids,
+            )
+            entities = [
+                {
+                    "id": record["id"],
+                    "name": record["name"],
+                    "type": record["type"],
+                    "types": record["types"],
+                    "metadata": record["metadata"],
+                    "embedding": record["embedding"],
+                }
+                async for record in entities_result
+            ]
+            mentions_result = await session.run(
+                cast(LiteralString, """
+                    MATCH (d:Document {tenant_id: $tenant_id})-[r:MENTIONS]->(e:Entity {tenant_id: $tenant_id})
+                    WHERE d.id IN $doc_ids AND e.concept_gen IS NULL
+                    RETURN d.id AS doc_id, e.id AS entity_id, r.confidence AS confidence
+                """),
+                tenant_id=self.agent_id,
+                doc_ids=doc_ids,
+            )
+            mentions = [
+                {
+                    "doc_id": record["doc_id"],
+                    "entity_id": record["entity_id"],
+                    "confidence": record["confidence"],
+                }
+                async for record in mentions_result
+            ]
+            provenance_result = await session.run(
+                cast(LiteralString, """
+                    MATCH (d:Document {tenant_id: $tenant_id})-[r:PROVENANCE]->(e:Entity {tenant_id: $tenant_id})
+                    WHERE d.id IN $doc_ids AND e.concept_gen IS NULL
+                    RETURN d.id AS doc_id, e.id AS entity_id
+                """),
+                tenant_id=self.agent_id,
+                doc_ids=doc_ids,
+            )
+            provenance = [
+                {"doc_id": record["doc_id"], "entity_id": record["entity_id"]}
+                async for record in provenance_result
+            ]
+            relations_result = await session.run(
+                cast(LiteralString, """
+                    MATCH (s:Entity {tenant_id: $tenant_id})-[r:RELATED_TO]->(t:Entity {tenant_id: $tenant_id})
+                    WHERE r.concept_gen IS NULL AND $donor_key IN coalesce(r.source_files, [])
+                    RETURN s.id AS source_id, t.id AS target_id, r.type AS rel_type, r.weight AS weight
+                """),
+                tenant_id=self.agent_id,
+                donor_key=donor_key,
+            )
+            relations = [
+                {
+                    "source_id": record["source_id"],
+                    "target_id": record["target_id"],
+                    "rel_type": record["rel_type"],
+                    "weight": record["weight"],
+                }
+                async for record in relations_result
+            ]
+            similar_result = await session.run(
+                cast(LiteralString, f"""
+                    MATCH (a:Document {{tenant_id: $tenant_id}})-[r:{relation}]->(b:Document {{tenant_id: $tenant_id}})
+                    WHERE a.id IN $doc_ids OR b.id IN $doc_ids
+                    RETURN a.id AS doc_id, b.id AS other_id, r.score AS score
+                """),
+                tenant_id=self.agent_id,
+                doc_ids=doc_ids,
+            )
+            similar = [
+                {
+                    "doc_id": record["doc_id"],
+                    "other_id": record["other_id"],
+                    "score": record["score"],
+                }
+                async for record in similar_result
+            ]
+        return {
+            "entities": entities,
+            "mentions": mentions,
+            "provenance": provenance,
+            "relations": relations,
+            "similar": similar,
+        }
+
+    async def _read_concept_artifacts(
+        self,
+        doc_ids: List[str],
+        donor_key: str,
+        entity_embedding_prop: str,
+        relation: str,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Read-only: the concept-phase artifacts of the donor documents (concept-tagged entities/edges)."""
+        await self._ensure_connected()
+        async with self._get_session() as session:
+            entities_result = await session.run(
+                cast(LiteralString, f"""
+                    MATCH (d:Document {{tenant_id: $tenant_id}})-[:PROVENANCE]->(e:Entity {{tenant_id: $tenant_id}})
+                    WHERE d.id IN $doc_ids AND e.concept_gen IS NOT NULL
+                    RETURN DISTINCT e.id AS id, e.name AS name, e.type AS type, e.types AS types,
+                           e.metadata AS metadata, e.concept_gen AS concept_gen,
+                           e.concept_gen_active AS concept_gen_active,
+                           e.{entity_embedding_prop} AS embedding
+                """),
+                tenant_id=self.agent_id,
+                doc_ids=doc_ids,
+            )
+            entities = [
+                {
+                    "id": record["id"],
+                    "name": record["name"],
+                    "type": record["type"],
+                    "types": record["types"],
+                    "metadata": record["metadata"],
+                    "concept_gen": record["concept_gen"],
+                    "concept_gen_active": record["concept_gen_active"],
+                    "embedding": record["embedding"],
+                }
+                async for record in entities_result
+            ]
+            provenance_result = await session.run(
+                cast(LiteralString, """
+                    MATCH (d:Document {tenant_id: $tenant_id})-[r:PROVENANCE]->(e:Entity {tenant_id: $tenant_id})
+                    WHERE d.id IN $doc_ids AND e.concept_gen IS NOT NULL
+                    RETURN d.id AS doc_id, e.id AS entity_id
+                """),
+                tenant_id=self.agent_id,
+                doc_ids=doc_ids,
+            )
+            provenance = [
+                {"doc_id": record["doc_id"], "entity_id": record["entity_id"]}
+                async for record in provenance_result
+            ]
+            relations_result = await session.run(
+                cast(LiteralString, """
+                    MATCH (s:Entity {tenant_id: $tenant_id})-[r:RELATED_TO]->(t:Entity {tenant_id: $tenant_id})
+                    WHERE r.concept_gen IS NOT NULL AND $donor_key IN coalesce(r.source_files, [])
+                    RETURN s.id AS source_id, t.id AS target_id, r.type AS rel_type, r.weight AS weight,
+                           r.text AS text, r.concept_gen AS concept_gen
+                """),
+                tenant_id=self.agent_id,
+                donor_key=donor_key,
+            )
+            relations = [
+                {
+                    "source_id": record["source_id"],
+                    "target_id": record["target_id"],
+                    "rel_type": record["rel_type"],
+                    "weight": record["weight"],
+                    "text": record["text"],
+                    "concept_gen": record["concept_gen"],
+                }
+                async for record in relations_result
+            ]
+            similar_result = await session.run(
+                cast(LiteralString, f"""
+                    MATCH (a:Document {{tenant_id: $tenant_id}})-[r:{relation}]->(b:Document {{tenant_id: $tenant_id}})
+                    WHERE a.id IN $doc_ids OR b.id IN $doc_ids
+                    RETURN a.id AS doc_id, b.id AS other_id, r.score AS score
+                """),
+                tenant_id=self.agent_id,
+                doc_ids=doc_ids,
+            )
+            similar = [
+                {
+                    "doc_id": record["doc_id"],
+                    "other_id": record["other_id"],
+                    "score": record["score"],
+                }
+                async for record in similar_result
+            ]
+        return {
+            "entities": entities,
+            "provenance": provenance,
+            "relations": relations,
+            "similar": similar,
+        }
+
+    @staticmethod
+    def _merged_entity_metadata(raw: Any, new_doc_ids: List[str]) -> str:
+        """The donor entity metadata with the new source's document ids added to ``source_documents``."""
+        meta = _stored_metadata(raw)
+        docs = list(meta.get("source_documents") or [])
+        for doc_id in new_doc_ids:
+            if doc_id not in docs:
+                docs.append(doc_id)
+        return json.dumps({"source_documents": docs, "confidence": meta.get("confidence")})
+
+    async def _write_spacy_clone(
+        self,
+        artifacts: Dict[str, List[Dict[str, Any]]],
+        doc_map: Dict[str, str],
+        new_doc_ids: List[str],
+        new_key: str,
+        entity_embedding_prop: str,
+        relation: str,
+    ) -> Dict[str, int]:
+        """Write the cloned spaCy artifacts for the new source in ONE transaction."""
+        entities = [
+            {
+                "id": ent["id"],
+                "name": ent.get("name"),
+                "type": ent.get("type"),
+                "types": ent.get("types"),
+                "metadata": self._merged_entity_metadata(ent.get("metadata"), new_doc_ids),
+                "embedding": ent.get("embedding"),
+            }
+            for ent in artifacts["entities"]
+        ]
+        mentions = [
+            {
+                "doc_id": doc_map[m["doc_id"]],
+                "entity_id": m["entity_id"],
+                "confidence": m.get("confidence"),
+            }
+            for m in artifacts["mentions"]
+            if m["doc_id"] in doc_map
+        ]
+        provenance = [
+            {"doc_id": doc_map[p["doc_id"]], "entity_id": p["entity_id"]}
+            for p in artifacts["provenance"]
+            if p["doc_id"] in doc_map
+        ]
+        relations = [
+            {
+                "source_id": r["source_id"],
+                "target_id": r["target_id"],
+                "rel_type": r["rel_type"],
+                "weight": r.get("weight"),
+                "source_files": [new_key],
+            }
+            for r in artifacts["relations"]
+        ]
+        similar = self._map_similar_edges(artifacts["similar"], doc_map)
+
+        async def _write(tx) -> None:
+            if entities:
+                await tx.run(
+                    cast(LiteralString, f"""
+                        UNWIND $entities AS ent
+                        MERGE (e:Entity {{id: ent.id, tenant_id: $tenant_id}})
+                        ON CREATE SET
+                            e.name = ent.name,
+                            e.type = ent.type,
+                            e.types = ent.types,
+                            e.metadata = ent.metadata,
+                            e.{entity_embedding_prop} = ent.embedding
+                        ON MATCH SET
+                            e.metadata = ent.metadata,
+                            e.{entity_embedding_prop} = coalesce(e.{entity_embedding_prop}, ent.embedding)
+                    """),
+                    entities=entities,
+                    tenant_id=self.agent_id,
+                )
+            if mentions:
+                await tx.run(
+                    cast(LiteralString, """
+                        UNWIND $mentions AS m
+                        MATCH (d:Document {id: m.doc_id, tenant_id: $tenant_id})
+                        MATCH (e:Entity {id: m.entity_id, tenant_id: $tenant_id})
+                        MERGE (d)-[r:MENTIONS]->(e)
+                        ON CREATE SET r.created_at = datetime(), r.confidence = m.confidence
+                        ON MATCH SET r.last_seen = datetime(), r.confidence = m.confidence
+                    """),
+                    mentions=mentions,
+                    tenant_id=self.agent_id,
+                )
+            if provenance:
+                await tx.run(
+                    cast(LiteralString, """
+                        UNWIND $provenance AS p
+                        MATCH (d:Document {id: p.doc_id, tenant_id: $tenant_id})
+                        MATCH (e:Entity {id: p.entity_id, tenant_id: $tenant_id})
+                        MERGE (d)-[:PROVENANCE]->(e)
+                        SET e.tracked_by_provenance = true
+                    """),
+                    provenance=provenance,
+                    tenant_id=self.agent_id,
+                )
+            if relations:
+                await tx.run(
+                    cast(LiteralString, """
+                        UNWIND $relations AS rel
+                        MATCH (s:Entity {id: rel.source_id, tenant_id: $tenant_id})
+                        MATCH (t:Entity {id: rel.target_id, tenant_id: $tenant_id})
+                        MERGE (s)-[r:RELATED_TO {type: rel.rel_type}]->(t)
+                        ON CREATE SET
+                            r.weight = rel.weight,
+                            r.created_at = datetime(),
+                            r.source_files = rel.source_files
+                        ON MATCH SET r.source_files = CASE
+                            WHEN rel.source_files IS NULL THEN r.source_files
+                            WHEN r.source_files IS NULL THEN rel.source_files
+                            ELSE [x IN r.source_files WHERE NOT x IN rel.source_files] + rel.source_files
+                        END
+                    """),
+                    relations=relations,
+                    tenant_id=self.agent_id,
+                )
+            if similar:
+                await tx.run(
+                    cast(LiteralString, f"""
+                        UNWIND $similar AS sim
+                        MATCH (a:Document {{id: sim.doc_id, tenant_id: $tenant_id}})
+                        MATCH (b:Document {{id: sim.other_id, tenant_id: $tenant_id}})
+                        MERGE (a)-[r:{relation}]->(b)
+                        SET r.score = sim.score, r.updated_at = datetime()
+                    """),
+                    similar=similar,
+                    tenant_id=self.agent_id,
+                )
+
+        async with self._get_session() as session:
+            await session.execute_write(_write)
+        return {"processed": len(entities) + len(relations)}
+
+    async def _write_concept_clone(
+        self,
+        artifacts: Dict[str, List[Dict[str, Any]]],
+        doc_map: Dict[str, str],
+        new_doc_ids: List[str],
+        new_key: str,
+        entity_embedding_prop: str,
+        relation: str,
+    ) -> Dict[str, int]:
+        """Write the cloned concept artifacts for the new source in ONE transaction."""
+        entities = [
+            {
+                "id": ent["id"],
+                "name": ent.get("name"),
+                "type": ent.get("type"),
+                "types": ent.get("types"),
+                "metadata": self._merged_entity_metadata(ent.get("metadata"), new_doc_ids),
+                "concept_gen": ent.get("concept_gen"),
+                "concept_gen_active": ent.get("concept_gen_active"),
+                "embedding": ent.get("embedding"),
+            }
+            for ent in artifacts["entities"]
+        ]
+        provenance = [
+            {"doc_id": doc_map[p["doc_id"]], "entity_id": p["entity_id"]}
+            for p in artifacts["provenance"]
+            if p["doc_id"] in doc_map
+        ]
+        relations = [
+            {
+                "source_id": r["source_id"],
+                "target_id": r["target_id"],
+                "rel_type": r["rel_type"],
+                "weight": r.get("weight"),
+                "text": r.get("text"),
+                "concept_gen": r.get("concept_gen"),
+                "source_files": [new_key],
+            }
+            for r in artifacts["relations"]
+        ]
+        similar = self._map_similar_edges(artifacts["similar"], doc_map)
+
+        async def _write(tx) -> None:
+            if entities:
+                await tx.run(
+                    cast(LiteralString, f"""
+                        UNWIND $entities AS ent
+                        MERGE (e:Entity {{id: ent.id, tenant_id: $tenant_id}})
+                        ON CREATE SET
+                            e.name = ent.name,
+                            e.type = ent.type,
+                            e.types = ent.types,
+                            e.metadata = ent.metadata,
+                            e.concept_gen = ent.concept_gen,
+                            e.concept_gen_active = ent.concept_gen_active,
+                            e.{entity_embedding_prop} = ent.embedding
+                        ON MATCH SET
+                            e.metadata = ent.metadata,
+                            e.concept_gen = ent.concept_gen,
+                            e.concept_gen_active = ent.concept_gen_active,
+                            e.{entity_embedding_prop} = coalesce(e.{entity_embedding_prop}, ent.embedding)
+                    """),
+                    entities=entities,
+                    tenant_id=self.agent_id,
+                )
+            if provenance:
+                await tx.run(
+                    cast(LiteralString, """
+                        UNWIND $provenance AS p
+                        MATCH (d:Document {id: p.doc_id, tenant_id: $tenant_id})
+                        MATCH (e:Entity {id: p.entity_id, tenant_id: $tenant_id})
+                        MERGE (d)-[:PROVENANCE]->(e)
+                        SET e.tracked_by_provenance = true
+                    """),
+                    provenance=provenance,
+                    tenant_id=self.agent_id,
+                )
+            if relations:
+                await tx.run(
+                    cast(LiteralString, """
+                        UNWIND $relations AS rel
+                        MATCH (s:Entity {id: rel.source_id, tenant_id: $tenant_id})
+                        MATCH (t:Entity {id: rel.target_id, tenant_id: $tenant_id})
+                        MERGE (s)-[r:RELATED_TO {type: rel.rel_type}]->(t)
+                        SET r.concept_gen = rel.concept_gen
+                        SET r.weight = coalesce(r.weight, rel.weight)
+                        SET r.text = rel.text
+                        SET r.source_files = CASE
+                            WHEN rel.source_files IS NULL THEN r.source_files
+                            WHEN r.source_files IS NULL THEN rel.source_files
+                            ELSE [x IN r.source_files WHERE NOT x IN rel.source_files] + rel.source_files
+                        END
+                    """),
+                    relations=relations,
+                    tenant_id=self.agent_id,
+                )
+            if similar:
+                await tx.run(
+                    cast(LiteralString, f"""
+                        UNWIND $similar AS sim
+                        MATCH (a:Document {{id: sim.doc_id, tenant_id: $tenant_id}})
+                        MATCH (b:Document {{id: sim.other_id, tenant_id: $tenant_id}})
+                        MERGE (a)-[r:{relation}]->(b)
+                        SET r.score = sim.score, r.updated_at = datetime()
+                    """),
+                    similar=similar,
+                    tenant_id=self.agent_id,
+                )
+
+        async with self._get_session() as session:
+            await session.execute_write(_write)
+        return {"processed": len(relations)}
+
+    @tenant_write_locked("clone source graph")
+    async def clone_source_graph(
+        self,
+        donor_source: str,
+        donor_collection: str,
+        donor_chat_id: Optional[str],
+        source: str,
+        collection_name: str,
+        chat_id: Optional[str],
+        phase: str,
+        expected_hash: Optional[str],
+    ) -> Optional[Dict[str, int]]:
+        """Clone the graph artifacts of ``donor_source`` for ``source`` (same tenant/collection), without extraction.
+
+        Read-only donor queries first: the donor's Document metadata hash must equal ``expected_hash`` (the stored
+        chunks hash of the source), otherwise ``ReuseStale`` is raised before any write. The new source's Document
+        nodes are created by the embedding phase copy; this method maps the donor documents to them by content and
+        chunk position and clones the phase's artifacts (spaCy: entities, MENTIONS/PROVENANCE/RELATED_TO/SIMILAR_TO;
+        concept: concept entities, PROVENANCE/RELATED_TO/SIMILAR_TO), preserving the versioned embedding properties
+        and relation name of the stored generation. Returns counts, or None when cloning is not feasible.
+        """
+        from cat.rabbit_hole.phases import ReuseStale
+        from .phases import GRAPH_LLM_PHASE, GRAPH_SPACY_PHASE
+
+        if expected_hash is None:
+            return None
+        await self._ensure_connected()
+        stored_gen = await self._peek_generation()
+        names = self._versioned_names(stored_gen)
+        entity_embedding_prop = names["entity_embedding_prop"]
+        relation = names["relation"]
+
+        donor_docs = await self._read_source_documents(donor_source, donor_collection, donor_chat_id)
+        if not donor_docs:
+            raise ReuseStale(f"the graph donor {donor_source} has no documents")
+        donor_hashes = {_stored_metadata(doc.get("metadata")).get("hash") for doc in donor_docs}
+        if donor_hashes != {expected_hash}:
+            raise ReuseStale(f"the graph donor {donor_source} no longer holds these bytes")
+        new_docs = await self._read_source_documents(source, collection_name, chat_id)
+        if not new_docs:
+            return None
+        doc_map = self._map_donor_documents(donor_docs, new_docs)
+        if doc_map is None:
+            raise ReuseStale(f"the graph donor {donor_source} does not match the documents of {source}")
+        donor_key = provenance_key(donor_source, donor_chat_id)
+        new_key = provenance_key(source, chat_id)
+        new_doc_ids = list(doc_map.values())
+        if phase == GRAPH_SPACY_PHASE:
+            artifacts = await self._read_spacy_artifacts(
+                list(doc_map.keys()), donor_key, entity_embedding_prop, relation,
+            )
+            return await self._write_spacy_clone(
+                artifacts, doc_map, new_doc_ids, new_key, entity_embedding_prop, relation,
+            )
+        if phase == GRAPH_LLM_PHASE:
+            artifacts = await self._read_concept_artifacts(
+                list(doc_map.keys()), donor_key, entity_embedding_prop, relation,
+            )
+            return await self._write_concept_clone(
+                artifacts, doc_map, new_doc_ids, new_key, entity_embedding_prop, relation,
+            )
+        return None
 
     def spacy_phase_settings(self) -> Dict[str, Any]:
         """The material settings of the spaCy phase (its tag): the models and the two extraction toggles.

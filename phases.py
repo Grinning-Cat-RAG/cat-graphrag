@@ -23,11 +23,23 @@ so a module-level binding would compare against the PRE-reload class and every `
 """
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 from typing import Any, Tuple
 
 from cat.db.cruds import ingestions as crud_ingestions
+from cat.log import log
+from cat.rabbit_hole import chunks
 from cat.rabbit_hole.diagnosis import Finding, PhaseDiagnosis
-from cat.rabbit_hole.phases import PHASE_EMBEDDING, IngestionPhase, IngestionSource, PhaseResult
+from cat.rabbit_hole.phases import (
+    PHASE_EMBEDDING,
+    IngestionPhase,
+    IngestionSource,
+    PhaseResult,
+    ReuseDonor,
+    ReuseStale,
+)
 from cat.services.factory.embedder import embedding_size
 from cat.services.memory.models import VectorMemoryType
 
@@ -46,9 +58,24 @@ def graphrag_handler(cat):
     return handler if isinstance(handler, GraphRAGHandler) else None
 
 
+def collection_for_chat(chat_id: str | None) -> str:
+    """The collection holding the points of a source: the knowledge base, or the episodic memory of its chat."""
+    return str(VectorMemoryType.DECLARATIVE if chat_id is None else VectorMemoryType.EPISODIC)
+
+
 def collection_of(source: IngestionSource) -> str:
     """The collection holding the points of the source: the knowledge base, or the episodic memory of its chat."""
-    return str(VectorMemoryType.DECLARATIVE if source.chat_id is None else VectorMemoryType.EPISODIC)
+    return collection_for_chat(source.chat_id)
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str, ensure_ascii=False)
+
+
+def _reuse_key(phase_id: str, settings: Any, upstream: dict[str, str]) -> str:
+    """The content reuse key of a graph phase: its id, settings and the upstream reuse keys (never the source name)."""
+    folded = "|".join(f"{name}={upstream[name]}" for name in sorted(upstream))
+    return hashlib.sha256(f"{phase_id}:{_canonical(settings)}:{folded}".encode()).hexdigest()
 
 
 def _as_count(value: Any) -> int | None:
@@ -71,6 +98,9 @@ def to_result(phase_id: str, raw: Any) -> PhaseResult:
 
 
 class _GraphPhase(IngestionPhase):
+    #: The upstream reuse keys that must be present for this phase to deduplicate (its direct dependency).
+    _reuse_required_upstream: Tuple[str, ...] = ()
+
     async def applies_to(self, source: IngestionSource, cat) -> Tuple[bool, str | None]:
         if graphrag_handler(cat) is None:
             return False, _INACTIVE
@@ -91,6 +121,94 @@ class _GraphPhase(IngestionPhase):
     async def _embedder_size(self, cat) -> int:
         """The dimensionality of the active embedder (read-only)."""
         return await embedding_size(await cat.lizard.embedder())
+
+    async def reuse_key(self, source: IngestionSource, cat) -> str | None:
+        """The content key of the graph artifacts: the phase id, its settings and the upstream reuse keys.
+
+        The source name is deliberately excluded: two sources with the same content and settings share the key.
+        """
+        upstream = {
+            name: self.upstream_reuse_keys[name]
+            for name in ("parsing_chunking", "embedding", "graph_spacy_extraction")
+            if self.upstream_reuse_keys.get(name)
+        }
+        if not upstream or not any(
+            self.upstream_reuse_keys.get(name) for name in self._reuse_required_upstream
+        ):
+            return None
+        settings = await self.settings(cat)
+        if settings is None:
+            return None
+        return _reuse_key(self.id, settings, upstream)
+
+    async def _source_hash(self, source: IngestionSource, cat, handler) -> str | None:
+        """The content hash of the source's stored chunks (the inputs the graph must match), or None without them."""
+        rabbit_hole = getattr(cat, "rabbit_hole", None)
+        pending = getattr(rabbit_hole, "_pending_chunks", None)
+        if pending and pending[0] == source.name:
+            docs = pending[1]
+            return next((doc.metadata.get("hash") for doc in docs if doc.metadata.get("hash")), None)
+        file_manager = getattr(cat, "file_manager", None)
+        if file_manager is not None:
+            try:
+                docs, _ = await asyncio.to_thread(
+                    chunks.read_chunks, file_manager, source.agent_id, source.chat_id, source.name,
+                )
+                return next((doc.metadata.get("hash") for doc in docs if doc.metadata.get("hash")), None)
+            except Exception:  # noqa: BLE001 - no stored chunks: fall back to the stored Document metadata
+                pass
+        try:
+            points = await handler.get_source_points(collection_of(source), source.name, source.chat_id)
+        except Exception:  # noqa: BLE001 - a read failure is a miss, never a failure of the phase
+            return None
+        for point in points:
+            metadata = (getattr(point, "payload", None) or {}).get("metadata") or {}
+            if metadata.get("hash"):
+                return metadata["hash"]
+        return None
+
+    async def copy(self, donor: ReuseDonor, source: IngestionSource, cat) -> PhaseResult | None:
+        """Clone the donor source's graph artifacts for the source without running the extraction.
+
+        The donor graph must match the source's stored chunks hash (``ReuseStale`` otherwise, before any write). The
+        new source's Document nodes are created by the embedding phase copy; the clone maps the donor documents to
+        them and copies the phase's artifacts under the same tenant/collection.
+        """
+        handler = graphrag_handler(cat)
+        if handler is None:
+            return None
+        if donor.agent_id != source.agent_id:
+            return None  # the graph of an agent is its own
+        if self.id == GRAPH_SPACY_PHASE:
+            # the embedding copy started the extraction tasks of the new source: its graph is cloned, not extracted
+            await handler._discard_source_tasks(source.name, source.chat_id)
+        expected_hash = await self._source_hash(source, cat, handler)
+        if expected_hash is None:
+            return None
+        try:
+            counts = await handler.clone_source_graph(
+                donor.name,
+                collection_for_chat(donor.chat_id),
+                donor.chat_id,
+                source.name,
+                collection_of(source),
+                source.chat_id,
+                self.id,
+                expected_hash,
+            )
+        except ReuseStale:
+            raise
+        except Exception as e:  # noqa: BLE001 - the dedup is an optimization, never a failure of the phase
+            log.warning(
+                f"Agent id: {source.agent_id}. {self.id} reuse skipped for {source.name}: {e}"
+            )
+            return None
+        if counts is None:
+            return None
+        log.info(
+            f"Agent id: {source.agent_id}. Reused the {self.id} graph of {donor.name} for {source.name}."
+        )
+        return PhaseResult(status="done", processed=counts.get("processed"))
 
     def _empty_extraction_findings(self, row: dict[str, Any], source: IngestionSource) -> list[Finding]:
         """The ``graph.empty_extraction`` findings from THIS phase's diary warnings."""
@@ -124,6 +242,7 @@ class GraphSpacyPhase(_GraphPhase):
     id = GRAPH_SPACY_PHASE
     label = "Extracting the entities"
     depends_on = (PHASE_EMBEDDING,)
+    _reuse_required_upstream = ("embedding",)
 
     async def settings(self, cat) -> Any:
         handler = graphrag_handler(cat)
@@ -313,6 +432,7 @@ class GraphConceptPhase(_GraphPhase):
     id = GRAPH_LLM_PHASE
     label = "Extracting the concepts"
     depends_on = (GRAPH_SPACY_PHASE,)
+    _reuse_required_upstream = (GRAPH_SPACY_PHASE, PHASE_EMBEDDING)
     # an LLM-backed phase must not hold its source for the generic hour of ``not_ready``
     not_ready_budget_seconds = 300.0
 
@@ -366,4 +486,12 @@ class GraphConceptPhase(_GraphPhase):
             return self._crashed(e)
 
 
-__all__ = ["GRAPH_LLM_PHASE", "GRAPH_SPACY_PHASE", "GraphConceptPhase", "GraphSpacyPhase", "collection_of", "to_result"]
+__all__ = [
+    "GRAPH_LLM_PHASE",
+    "GRAPH_SPACY_PHASE",
+    "GraphConceptPhase",
+    "GraphSpacyPhase",
+    "collection_for_chat",
+    "collection_of",
+    "to_result",
+]
