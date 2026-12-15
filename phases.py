@@ -25,7 +25,10 @@ from __future__ import annotations
 
 from typing import Any, Tuple
 
+from cat.db.cruds import ingestions as crud_ingestions
+from cat.rabbit_hole.diagnosis import Finding, PhaseDiagnosis
 from cat.rabbit_hole.phases import PHASE_EMBEDDING, IngestionPhase, IngestionSource, PhaseResult
+from cat.services.factory.embedder import embedding_size
 from cat.services.memory.models import VectorMemoryType
 
 GRAPH_SPACY_PHASE = "graph_spacy_extraction"
@@ -85,6 +88,37 @@ class _GraphPhase(IngestionPhase):
             source.name, collection_of(source), source.chat_id, phase=self.id,
         )
 
+    async def _embedder_size(self, cat) -> int:
+        """The dimensionality of the active embedder (read-only)."""
+        return await embedding_size(await cat.lizard.embedder())
+
+    def _empty_extraction_findings(self, row: dict[str, Any], source: IngestionSource) -> list[Finding]:
+        """The ``graph.empty_extraction`` findings from THIS phase's diary warnings."""
+        entry = (row.get("completed_phases") or {}).get(self.id) or {}
+        findings: list[Finding] = []
+        for warning in entry.get("warnings") or []:
+            if not isinstance(warning, dict):
+                warning = {"code": warning}
+            if crud_ingestions.normalize_warning_code(warning.get("code")) != "empty_extraction":
+                continue
+            detail = (
+                warning.get("message")
+                or warning.get("detail")
+                or f"Phase {self.id} reported an empty extraction for the source {source.name}"
+            )
+            findings.append(Finding(
+                code="graph.empty_extraction", severity="warning", detail=str(detail),
+            ))
+        return findings
+
+    def _crashed(self, error: Exception) -> PhaseDiagnosis:
+        """The diagnosis of a phase whose diagnostic raised: the orchestrator reports it as crashed."""
+        return PhaseDiagnosis(
+            phase_id=self.id,
+            status="failed",
+            findings=(Finding(code="diagnostic.crashed", severity="error", detail=str(error)),),
+        )
+
 
 class GraphSpacyPhase(_GraphPhase):
     id = GRAPH_SPACY_PHASE
@@ -101,6 +135,178 @@ class GraphSpacyPhase(_GraphPhase):
             return PhaseResult(status="skipped", reason=_INACTIVE)
         raw = await handler.run_spacy_extraction_phase(source.name, collection_of(source), source.chat_id)
         return to_result(self.id, raw)
+
+    async def diagnose(self, source: IngestionSource, cat) -> PhaseDiagnosis:
+        """Diagnose the graph artifacts the spaCy phase produced for the source (read-only).
+
+        Owns the shared graph checks (documents, embeddings, dangling MENTIONS, indexes, Epoch, collection and
+        document count) so the concept phase never reports them twice."""
+        applies, reason = await self.applies_to(source, cat)
+        if not applies:
+            return PhaseDiagnosis(phase_id=self.id, status="skipped", reason=reason)
+        handler = graphrag_handler(cat)
+        if handler is None:
+            return PhaseDiagnosis(phase_id=self.id, status="skipped", reason=_INACTIVE)
+        try:
+            embedder_size = await self._embedder_size(cat)
+            data = await handler.diagnose_source(
+                source.name, collection_of(source), source.chat_id, self.id, embedder_size,
+            )
+            row = await crud_ingestions.get_status(source.agent_id, source.chat_id, source.name) or {}
+            findings = self._empty_extraction_findings(row, source)
+            findings.extend(self._spacy_findings(source, data, embedder_size))
+            return PhaseDiagnosis(
+                phase_id=self.id,
+                status="ok" if not findings else "findings",
+                findings=tuple(findings),
+            )
+        except Exception as e:  # noqa: BLE001 - the orchestrator reports a crashed phase
+            return self._crashed(e)
+
+    def _spacy_findings(self, source: IngestionSource, data: dict[str, Any], embedder_size: int) -> list[Finding]:
+        """Map the ``diagnose_source`` counts of the spaCy phase's artifacts to findings."""
+        findings: list[Finding] = []
+        chunk_points = int(data.get("chunk_points") or 0)
+        documents = int(data.get("documents") or 0)
+        missing_documents = max(0, chunk_points - documents)
+        if missing_documents:
+            findings.append(Finding(
+                code="graph.document_missing", severity="error",
+                detail=(
+                    f"{missing_documents} chunk points have no Document node "
+                    f"for the source {source.name}"
+                ),
+                count=missing_documents, expected=chunk_points,
+            ))
+        if documents != chunk_points:
+            findings.append(Finding(
+                code="graph.document_count_mismatch", severity="warning",
+                detail=(
+                    f"The source {source.name} has {documents} Document nodes "
+                    f"for {chunk_points} chunk points"
+                ),
+                count=documents, expected=chunk_points,
+            ))
+        documents_without_embedding = int(data.get("documents_without_embedding") or 0)
+        if documents_without_embedding:
+            findings.append(Finding(
+                code="graph.document_embedding_missing", severity="error",
+                detail=(
+                    f"{documents_without_embedding} Document nodes lack the current-generation "
+                    f"embedding for the source {source.name}"
+                ),
+                count=documents_without_embedding, expected=documents,
+            ))
+        entities_without_embedding = int(data.get("entities_without_embedding") or 0)
+        if entities_without_embedding:
+            findings.append(Finding(
+                code="graph.entity_embedding_missing", severity="error",
+                detail=(
+                    f"{entities_without_embedding} Entity nodes lack the current-generation "
+                    f"embedding for the source {source.name}"
+                ),
+                count=entities_without_embedding,
+            ))
+        mentions_dangling = int(data.get("mentions_dangling") or 0)
+        if mentions_dangling:
+            findings.append(Finding(
+                code="graph.mentions_dangling", severity="error",
+                detail=(
+                    f"{mentions_dangling} MENTIONS edges cross the tenant boundary "
+                    f"for the source {source.name}"
+                ),
+                count=mentions_dangling,
+            ))
+        duplicate_entities = int(data.get("duplicate_entities") or 0)
+        if duplicate_entities:
+            findings.append(Finding(
+                code="graph.duplicate_entities", severity="warning",
+                detail=(
+                    f"{duplicate_entities} duplicate entity name group(s) in the tenant "
+                    f"for the source {source.name}"
+                ),
+                count=duplicate_entities,
+            ))
+        orphan_entities = int(data.get("orphan_entities") or 0)
+        if orphan_entities:
+            findings.append(Finding(
+                code="graph.orphan_entity", severity="warning",
+                detail=(
+                    f"{orphan_entities} Entity nodes have no incoming MENTIONS "
+                    f"in the tenant for the source {source.name}"
+                ),
+                count=orphan_entities,
+            ))
+        missing_indexes: list[str] = []
+        if not data.get("document_index_present"):
+            missing_indexes.append(str(data.get("document_index_name") or "document vector index"))
+        if not data.get("entity_index_present"):
+            missing_indexes.append(str(data.get("entity_index_name") or "entity vector index"))
+        if missing_indexes:
+            findings.append(Finding(
+                code="graph.index_missing", severity="error",
+                detail=(
+                    f"Missing vector index(es) for the source {source.name}: "
+                    f"{', '.join(missing_indexes)}"
+                ),
+                count=len(missing_indexes),
+            ))
+        mismatched: list[str] = []
+        document_dims = data.get("document_index_dimensions")
+        if (
+            data.get("document_index_present")
+            and document_dims is not None
+            and int(document_dims) != embedder_size
+        ):
+            mismatched.append(
+                f"{data.get('document_index_name') or 'document vector index'}={document_dims}"
+            )
+        entity_dims = data.get("entity_index_dimensions")
+        if (
+            data.get("entity_index_present")
+            and entity_dims is not None
+            and int(entity_dims) != embedder_size
+        ):
+            mismatched.append(
+                f"{data.get('entity_index_name') or 'entity vector index'}={entity_dims}"
+            )
+        if mismatched:
+            findings.append(Finding(
+                code="graph.index_dim_mismatch", severity="error",
+                detail=(
+                    f"Vector index dimensions differ from the embedder size {embedder_size} "
+                    f"for the source {source.name}: {', '.join(mismatched)}"
+                ),
+                count=len(mismatched), expected=embedder_size,
+            ))
+        if not data.get("generation_matches", True):
+            findings.append(Finding(
+                code="graph.epoch_mismatch", severity="error",
+                detail=(
+                    f"Stored Epoch generation {data.get('stored_generation')!r} differs from "
+                    f"the handler generation {data.get('handler_generation')!r} "
+                    f"for the source {source.name}"
+                ),
+            ))
+        collection_present = bool(data.get("collection_present", True))
+        belongs_to_present = bool(data.get("belongs_to_present", True))
+        if not collection_present or not belongs_to_present:
+            parts: list[str] = []
+            if not collection_present:
+                parts.append("Collection node absent")
+            if not belongs_to_present:
+                parts.append(
+                    f"{int(data.get('belongs_to_missing') or 0)} Document nodes lack BELONGS_TO"
+                )
+            findings.append(Finding(
+                code="graph.collection_missing", severity="error",
+                detail=f"{'; '.join(parts)} for the source {source.name}",
+                count=(
+                    int(data.get("belongs_to_missing") or 0)
+                    if not belongs_to_present else None
+                ),
+            ))
+        return findings
 
 
 class GraphConceptPhase(_GraphPhase):
@@ -120,6 +326,44 @@ class GraphConceptPhase(_GraphPhase):
             return PhaseResult(status="skipped", reason=_INACTIVE)
         raw = await handler.run_llm_extraction_phase(source.name, collection_of(source), source.chat_id, cat)
         return to_result(self.id, raw)
+
+    async def diagnose(self, source: IngestionSource, cat) -> PhaseDiagnosis:
+        """Diagnose the concept artifacts the LLM phase produced for the source (read-only).
+
+        Owns only its own product: the empty-extraction warning and the dangling RELATED_TO/SIMILAR_TO edges."""
+        applies, reason = await self.applies_to(source, cat)
+        if not applies:
+            return PhaseDiagnosis(phase_id=self.id, status="skipped", reason=reason)
+        handler = graphrag_handler(cat)
+        if handler is None:
+            return PhaseDiagnosis(phase_id=self.id, status="skipped", reason=_INACTIVE)
+        try:
+            embedder_size = await self._embedder_size(cat)
+            data = await handler.diagnose_source(
+                source.name, collection_of(source), source.chat_id, self.id, embedder_size,
+            )
+            row = await crud_ingestions.get_status(source.agent_id, source.chat_id, source.name) or {}
+            findings = self._empty_extraction_findings(row, source)
+            dangling = (
+                int(data.get("related_to_dangling") or 0)
+                + int(data.get("similar_to_dangling") or 0)
+            )
+            if dangling:
+                findings.append(Finding(
+                    code="graph.relation_dangling", severity="error",
+                    detail=(
+                        f"{dangling} RELATED_TO/SIMILAR_TO edges cross the tenant boundary "
+                        f"for the source {source.name}"
+                    ),
+                    count=dangling,
+                ))
+            return PhaseDiagnosis(
+                phase_id=self.id,
+                status="ok" if not findings else "findings",
+                findings=tuple(findings),
+            )
+        except Exception as e:  # noqa: BLE001 - the orchestrator reports a crashed phase
+            return self._crashed(e)
 
 
 __all__ = ["GRAPH_LLM_PHASE", "GRAPH_SPACY_PHASE", "GraphConceptPhase", "GraphSpacyPhase", "collection_of", "to_result"]
