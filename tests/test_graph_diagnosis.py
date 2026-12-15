@@ -82,6 +82,12 @@ if __name__ == "__main__":
                 return FakeResult([{"gen": s.get("stored_generation")}])
             if "WITH d LIMIT 1" in q:
                 return FakeResult([{"count": s.get("chunk_points", 0)}])
+            if (
+                "MATCH (c:Collection" in q
+                and "RETURN count(d) AS count" in q
+                and "WITH d LIMIT 1" not in q
+            ):
+                return FakeResult([{"count": s.get("chunk_points", 0)}])
             if "RETURN count(c) > 0 AS present" in q:
                 return FakeResult([{"present": s.get("collection_present", True)}])
             if "AS documents" in q and "AS linked" in q:

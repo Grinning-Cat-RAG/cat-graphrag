@@ -3928,6 +3928,43 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             record = await result.single()
             return record["count"] if record else 0
 
+    async def count_source_chunk_points_exact(
+        self, collection_name: str, source: str, chat_id: str | None = None
+    ) -> int:
+        """Count the stored CHUNK points of ONE source (catalogue cards excluded), exact.
+
+        Unlike :meth:`count_source_chunk_points` (a 0/1 freshness probe with
+        ``LIMIT 1``), this returns the real count so the diagnostic can compare
+        it with the source's Document nodes.
+        """
+        await self._ensure_connected()
+
+        where_clauses = [
+            "d.tenant_id = $tenant_id",
+            "c.name = $collection_name",
+            "d.metadata CONTAINS $source_frag",
+            "NOT d.metadata CONTAINS $card_frag",
+        ]
+        params: Dict = {
+            "tenant_id": self.agent_id,
+            "collection_name": collection_name,
+            "source_frag": f'"source": {json.dumps(source)}',
+            "card_frag": '"is_catalogue_card": true',
+        }
+        if chat_id:
+            where_clauses.append("d.metadata CONTAINS $chat_frag")
+            params["chat_frag"] = f'"chat_id": {json.dumps(chat_id)}'
+
+        query = f"""
+        MATCH (c:Collection {{name: $collection_name, tenant_id: $tenant_id}})<-[:BELONGS_TO]-(d:Document)
+        WHERE {' AND '.join(where_clauses)}
+        RETURN count(d) AS count
+        """
+        async with self._get_session() as session:
+            result = await session.run(cast(LiteralString, query), **params)
+            record = await result.single()
+            return record["count"] if record else 0
+
     def _diagnose_source_filter(
         self, source: str, chat_id: str | None, *, text_points: bool = False
     ) -> Tuple[List[str], Dict[str, Any]]:
@@ -3983,7 +4020,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         clauses, params = self._diagnose_source_filter(source, chat_id)
         where = " AND ".join(clauses)
 
-        chunk_points = await self.count_source_chunk_points(collection_name, source, chat_id)
+        chunk_points = await self.count_source_chunk_points_exact(collection_name, source, chat_id)
 
         async with self._get_session() as session:
             collection_result = await session.run(
