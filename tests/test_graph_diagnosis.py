@@ -221,6 +221,23 @@ if __name__ == "__main__":
         data.update(overrides)
         return data
 
+    def fake_context(handler):
+        """A minimal agent context for tests that replace ``diagnose_source``."""
+        async def _context(collection_name, *, refresh=False):
+            return {
+                "collection_name": collection_name,
+                "stored_generation": "v1",
+                "handler_generation": "v1",
+                "generation_matches": True,
+                "names": handler._versioned_names("v1"),
+                "collection_present": True,
+                "duplicate_entities": 0,
+                "orphan_entities": 0,
+                "document_index_dimensions": 4,
+                "entity_index_dimensions": 4,
+            }
+        return _context
+
     async def with_row(row, coro_factory):
         original = crud_ingestions.get_status
 
@@ -541,6 +558,7 @@ if __name__ == "__main__":
             raise RuntimeError("boom")
 
         handler.diagnose_source = boom
+        handler.diagnose_agent_context = fake_context(handler)
         cat = FakeCat(handler, embedder_size=4)
         source = IngestionSource("tenant1", None, "doc.txt")
         for phase_class in (phases_mod.GraphSpacyPhase, phases_mod.GraphConceptPhase):
@@ -580,6 +598,7 @@ if __name__ == "__main__":
             return data
 
         handler.diagnose_source = fake_diagnose
+        handler.diagnose_agent_context = fake_context(handler)
 
         async def forbidden(*args, **kwargs):
             raise AssertionError("process/delete must not be called by diagnose")
@@ -648,6 +667,7 @@ if __name__ == "__main__":
             return data
 
         handler.diagnose_source = fake_diagnose
+        handler.diagnose_agent_context = fake_context(handler)
         cat = FakeCat(handler, embedder_size=4)
         source = IngestionSource("tenant1", None, "doc.txt")
         row = {
@@ -669,6 +689,7 @@ if __name__ == "__main__":
             return data
 
         handler.diagnose_source = fake_diagnose
+        handler.diagnose_agent_context = fake_context(handler)
         cat = FakeCat(handler, embedder_size=4)
         source = IngestionSource("tenant1", None, "doc.txt")
         diag = await with_row({}, lambda: phases_mod.GraphSpacyPhase().diagnose(source, cat))
@@ -699,6 +720,7 @@ if __name__ == "__main__":
             return data
 
         handler.diagnose_source = fake_diagnose
+        handler.diagnose_agent_context = fake_context(handler)
         cat = FakeCat(handler, embedder_size=4)
         source = IngestionSource("tenant1", None, "doc.txt")
         diag = await with_row({}, lambda: phases_mod.GraphSpacyPhase().diagnose(source, cat))
@@ -733,6 +755,7 @@ if __name__ == "__main__":
             return data
 
         handler.diagnose_source = fake_diagnose
+        handler.diagnose_agent_context = fake_context(handler)
 
         async def forbidden(*args, **kwargs):
             raise AssertionError("process/delete must not be called by diagnose")
@@ -786,6 +809,7 @@ if __name__ == "__main__":
             return data
 
         handler.diagnose_source = fake_diagnose
+        handler.diagnose_agent_context = fake_context(handler)
         cat = FakeCat(handler, embedder_size=4)
         source = IngestionSource("tenant1", None, "doc.txt")
         row = {
@@ -798,6 +822,85 @@ if __name__ == "__main__":
         diag = await with_row(row, lambda: phases_mod.GraphConceptPhase().diagnose(source, cat))
         assert diag.status == "ok", diag
         assert diag.findings == ()
+
+    # ── tenant-wide hoisting and context cache ──────────────────────────────
+    async def test_tenant_wide_queries_run_once_across_sources():
+        state = make_state()
+        handler, session = make_diagnosis_handler(state)
+        context = await handler.diagnose_agent_context("declarative")
+        for index in range(3):
+            diag = await handler.diagnose_source(
+                f"doc{index}.txt", "declarative", None, "graph_spacy_extraction", 1024,
+                context=context,
+            )
+            assert diag["duplicate_entities"] == 0
+            assert diag["orphan_entities"] == 0
+
+        def count(fragment):
+            return sum(1 for q, _ in session.queries if fragment in q)
+
+        assert count("toLower(trim(e.name))") == 1
+        assert count("NOT (e)<-[:MENTIONS]-()") == 1
+        assert count("SHOW INDEXES") == 2  # document + entity index
+        assert count("RETURN count(c) > 0 AS present") == 1
+        assert count("RETURN e.generation AS gen") == 1
+        assert session.write_queries == []
+
+    async def test_diagnose_agent_context_cache_invalidates_on_generation_change():
+        state = make_state(stored_generation="v1")
+        handler, session = make_diagnosis_handler(state)
+        first = await handler.diagnose_agent_context("declarative")
+        second = await handler.diagnose_agent_context("declarative")
+        assert first["stored_generation"] == "v1"
+        assert second["stored_generation"] == "v1"
+
+        def count(fragment):
+            return sum(1 for q, _ in session.queries if fragment in q)
+
+        assert count("toLower(trim(e.name))") == 1
+        state["stored_generation"] = "v2"
+        third = await handler.diagnose_agent_context("declarative")
+        assert third["stored_generation"] == "v2"
+        assert count("toLower(trim(e.name))") == 2
+        assert count("RETURN e.generation AS gen") == 3
+        assert session.write_queries == []
+
+    async def test_spacy_phase_emits_tenant_wide_findings_once():
+        state = make_state(
+            stored_generation="v2",
+            duplicate_entities=1,
+            orphan_entities=2,
+            document_index_dimensions=None,
+            entity_index_dimensions=None,
+            collection_present=False,
+        )
+        handler, session = make_diagnosis_handler(state, generation="v1")
+        phase = phases_mod.GraphSpacyPhase()
+        cat = FakeCat(handler, embedder_size=4)
+        source1 = IngestionSource("tenant1", None, "doc1.txt")
+        source2 = IngestionSource("tenant1", None, "doc2.txt")
+        diag1 = await with_row({}, lambda: phase.diagnose(source1, cat))
+        diag2 = await with_row({}, lambda: phase.diagnose(source2, cat))
+        tenant_codes = {
+            "graph.duplicate_entities",
+            "graph.orphan_entity",
+            "graph.index_missing",
+            "graph.epoch_mismatch",
+            "graph.collection_missing",
+        }
+        codes1 = {f.code for f in diag1.findings}
+        codes2 = {f.code for f in diag2.findings}
+        assert tenant_codes <= codes1, codes1
+        assert not (tenant_codes & codes2), codes2
+
+        def count(fragment):
+            return sum(1 for q, _ in session.queries if fragment in q)
+
+        assert count("toLower(trim(e.name))") == 1
+        assert count("NOT (e)<-[:MENTIONS]-()") == 1
+        assert count("SHOW INDEXES") == 2
+        assert count("RETURN count(c) > 0 AS present") == 1
+        assert session.write_queries == []
 
     # ── write detector red/green proof ──────────────────────────────────────
     async def test_write_detector_rejects_writes():

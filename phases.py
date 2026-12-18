@@ -122,6 +122,25 @@ class _GraphPhase(IngestionPhase):
         """The dimensionality of the active embedder (read-only)."""
         return await embedding_size(await cat.lizard.embedder())
 
+    def _emit_once(self, key: tuple) -> bool:
+        """Whether a tenant/collection-wide finding should be emitted for this run."""
+        emitted = getattr(self, "_diagnose_emitted", None)
+        if emitted is None:
+            emitted = set()
+            self._diagnose_emitted = emitted
+        if key in emitted:
+            return False
+        emitted.add(key)
+        return True
+
+    def _mark_emitted(self, key: tuple) -> None:
+        """Record a tenant/collection-wide finding as already emitted."""
+        emitted = getattr(self, "_diagnose_emitted", None)
+        if emitted is None:
+            emitted = set()
+            self._diagnose_emitted = emitted
+        emitted.add(key)
+
     async def reuse_key(self, source: IngestionSource, cat) -> str | None:
         """The content key of the graph artifacts: the phase id, its settings and the upstream reuse keys.
 
@@ -268,8 +287,10 @@ class GraphSpacyPhase(_GraphPhase):
             return PhaseDiagnosis(phase_id=self.id, status="skipped", reason=_INACTIVE)
         try:
             embedder_size = await self._embedder_size(cat)
+            context = await handler.diagnose_agent_context(collection_of(source))
             data = await handler.diagnose_source(
                 source.name, collection_of(source), source.chat_id, self.id, embedder_size,
+                context=context,
             )
             row = await crud_ingestions.get_status(source.agent_id, source.chat_id, source.name) or {}
             findings = self._empty_extraction_findings(row, source)
@@ -336,24 +357,23 @@ class GraphSpacyPhase(_GraphPhase):
                 ),
                 count=mentions_dangling,
             ))
+        generation = data.get("stored_generation")
         duplicate_entities = int(data.get("duplicate_entities") or 0)
-        if duplicate_entities:
+        if duplicate_entities and self._emit_once(
+            (source.agent_id, generation, "tenant", "duplicate_entities")
+        ):
             findings.append(Finding(
                 code="graph.duplicate_entities", severity="warning",
-                detail=(
-                    f"{duplicate_entities} duplicate entity name group(s) in the tenant "
-                    f"for the source {source.name}"
-                ),
+                detail=f"{duplicate_entities} duplicate entity name group(s) in the tenant",
                 count=duplicate_entities,
             ))
         orphan_entities = int(data.get("orphan_entities") or 0)
-        if orphan_entities:
+        if orphan_entities and self._emit_once(
+            (source.agent_id, generation, "tenant", "orphan_entity")
+        ):
             findings.append(Finding(
                 code="graph.orphan_entity", severity="warning",
-                detail=(
-                    f"{orphan_entities} Entity nodes have no incoming MENTIONS "
-                    f"in the tenant for the source {source.name}"
-                ),
+                detail=f"{orphan_entities} Entity nodes have no incoming MENTIONS in the tenant",
                 count=orphan_entities,
             ))
         missing_indexes: list[str] = []
@@ -361,13 +381,12 @@ class GraphSpacyPhase(_GraphPhase):
             missing_indexes.append(str(data.get("document_index_name") or "document vector index"))
         if not data.get("entity_index_present"):
             missing_indexes.append(str(data.get("entity_index_name") or "entity vector index"))
-        if missing_indexes:
+        if missing_indexes and self._emit_once(
+            (source.agent_id, generation, "tenant", "index_missing")
+        ):
             findings.append(Finding(
                 code="graph.index_missing", severity="error",
-                detail=(
-                    f"Missing vector index(es) for the source {source.name}: "
-                    f"{', '.join(missing_indexes)}"
-                ),
+                detail=f"Missing vector index(es): {', '.join(missing_indexes)}",
                 count=len(missing_indexes),
             ))
         mismatched: list[str] = []
@@ -389,42 +408,57 @@ class GraphSpacyPhase(_GraphPhase):
             mismatched.append(
                 f"{data.get('entity_index_name') or 'entity vector index'}={entity_dims}"
             )
-        if mismatched:
+        if mismatched and self._emit_once(
+            (source.agent_id, generation, "tenant", "index_dim_mismatch")
+        ):
             findings.append(Finding(
                 code="graph.index_dim_mismatch", severity="error",
                 detail=(
-                    f"Vector index dimensions differ from the embedder size {embedder_size} "
-                    f"for the source {source.name}: {', '.join(mismatched)}"
+                    f"Vector index dimensions differ from the embedder size {embedder_size}: "
+                    f"{', '.join(mismatched)}"
                 ),
                 count=len(mismatched), expected=embedder_size,
             ))
-        if not data.get("generation_matches", True):
+        if not data.get("generation_matches", True) and self._emit_once(
+            (source.agent_id, generation, "tenant", "epoch_mismatch")
+        ):
             findings.append(Finding(
                 code="graph.epoch_mismatch", severity="error",
                 detail=(
                     f"Stored Epoch generation {data.get('stored_generation')!r} differs from "
-                    f"the handler generation {data.get('handler_generation')!r} "
-                    f"for the source {source.name}"
+                    f"the handler generation {data.get('handler_generation')!r}"
                 ),
             ))
         collection_present = bool(data.get("collection_present", True))
         belongs_to_present = bool(data.get("belongs_to_present", True))
         if not collection_present or not belongs_to_present:
-            parts: list[str] = []
-            if not collection_present:
-                parts.append("Collection node absent")
-            if not belongs_to_present:
-                parts.append(
-                    f"{int(data.get('belongs_to_missing') or 0)} Document nodes lack BELONGS_TO"
-                )
-            findings.append(Finding(
-                code="graph.collection_missing", severity="error",
-                detail=f"{'; '.join(parts)} for the source {source.name}",
-                count=(
-                    int(data.get("belongs_to_missing") or 0)
-                    if not belongs_to_present else None
-                ),
-            ))
+            belongs_missing = int(data.get("belongs_to_missing") or 0)
+            collection_key = (
+                source.agent_id, collection_of(source), generation, "collection_missing"
+            )
+            if belongs_missing > 0:
+                emit = True
+                self._mark_emitted(collection_key)
+            else:
+                emit = self._emit_once(collection_key)
+            if emit:
+                parts: list[str] = []
+                if not collection_present:
+                    parts.append("Collection node absent")
+                if not belongs_to_present:
+                    parts.append(
+                        f"{belongs_missing} Document nodes lack BELONGS_TO"
+                    )
+                detail = "; ".join(parts)
+                if belongs_missing > 0:
+                    detail += f" for the source {source.name}"
+                else:
+                    detail += f" for collection {collection_of(source)}"
+                findings.append(Finding(
+                    code="graph.collection_missing", severity="error",
+                    detail=detail,
+                    count=belongs_missing if not belongs_to_present else None,
+                ))
         return findings
 
 
@@ -459,8 +493,10 @@ class GraphConceptPhase(_GraphPhase):
             return PhaseDiagnosis(phase_id=self.id, status="skipped", reason=_INACTIVE)
         try:
             embedder_size = await self._embedder_size(cat)
+            context = await handler.diagnose_agent_context(collection_of(source))
             data = await handler.diagnose_source(
                 source.name, collection_of(source), source.chat_id, self.id, embedder_size,
+                context=context,
             )
             row = await crud_ingestions.get_status(source.agent_id, source.chat_id, source.name) or {}
             findings = self._empty_extraction_findings(row, source)

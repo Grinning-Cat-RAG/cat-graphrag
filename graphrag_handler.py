@@ -6,6 +6,7 @@ import json
 import re
 import hashlib
 import asyncio
+import time
 from typing import Any, List, Iterable, Dict, Tuple, Optional, AsyncContextManager, cast, LiteralString, Type, Annotated, Literal
 from neo4j import AsyncGraphDatabase, AsyncDriver, AsyncSession
 from neo4j.exceptions import Neo4jError
@@ -59,6 +60,10 @@ _last_graphrag_config: Dict[str, Dict[str, Any]] = {}
 #: await itself; without it a stalled socket keeps the phase ``processing``
 #: forever and the not-ready budget never gets a chance to run.
 LLM_CALL_TIMEOUT_DEFAULT_SECONDS = 180.0
+
+#: TTL of the tenant-wide diagnostic context cache (seconds). A generation
+#: change invalidates it immediately; the TTL bounds staleness of the rest.
+DIAGNOSE_CONTEXT_TTL_SECONDS = 60.0
 
 
 def llm_call_timeout_seconds() -> float:
@@ -516,6 +521,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         self._generation: Optional[str] = None
         self._names: Dict[str, str] = {}
         self._query_cache: Dict[str, Dict[str, str]] = {}
+        # Tenant-wide diagnostic context cache: (agent, collection, generation) -> (expires_at, context).
+        self._diagnose_context_cache: Dict[Tuple[str, str, str], Tuple[float, Dict[str, Any]]] = {}
 
         # Initialize entity extractor
         self._entity_extractor: Optional[EntityExtractor] = EntityExtractor(
@@ -4589,40 +4596,35 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             params["segment_frag"] = '"is_catalogue_card_segment": true'
         return clauses, params
 
-    async def diagnose_source(
-        self,
-        source: str,
-        collection_name: str,
-        chat_id: str | None,
-        phase_id: str,
-        embedder_size: int,
-    ) -> dict:
-        """Read-only diagnostic of the graph artifacts of one source.
+    async def diagnose_generation(self) -> str:
+        """Read-only current generation token of the tenant (never creates the Epoch)."""
+        return await self._peek_generation()
 
-        Counts the source's chunk points and Document nodes, the documents and
-        entities missing the current-generation embedding, the tenant-mismatched
-        MENTIONS/RELATED_TO/SIMILAR_TO edges, the duplicate entity names and
-        orphan entities of the tenant, the Collection/BELONGS_TO presence, the
-        document/entity vector index presence and dimensions, and the stored vs
-        handler generation. Every query is parameterized and bounded by the
-        source/tenant; nothing is written and the Epoch is never created.
+    async def diagnose_agent_context(
+        self, collection_name: str, *, refresh: bool = False
+    ) -> dict:
+        """Tenant/collection-wide diagnostic context, computed once per generation.
+
+        The doctor runs the same tenant-wide checks (duplicate/orphan entities,
+        vector indexes, Collection presence, Epoch generation) for every source
+        of an agent. Computing them once and caching the result keyed by
+        ``(agent, collection, stored_generation)`` removes the repeated Cypher
+        queries; a generation change or the short TTL invalidates the entry.
         """
         await self._ensure_connected()
         stored_gen = await self._peek_generation()
-        # A fresh doctor process never calls ``initialize``, so the in-memory
-        # generation is still None: treat it as the stored generation instead
-        # of reporting a false epoch mismatch (no Neo4j write).
+        now = time.monotonic()
+        cache = getattr(self, "_diagnose_context_cache", None)
+        if cache is None:
+            cache = {}
+            self._diagnose_context_cache = cache
+        key = (self.agent_id, collection_name, stored_gen)
+        entry = cache.get(key)
+        if not refresh and entry is not None and entry[0] > now:
+            return entry[1]
+
         handler_gen = self._generation if self._generation is not None else stored_gen
         names = self._versioned_names(stored_gen)
-        embedding_prop = names["embedding_prop"]
-        entity_embedding_prop = names["entity_embedding_prop"]
-        relation = names["relation"]
-
-        clauses, params = self._diagnose_source_filter(source, chat_id)
-        where = " AND ".join(clauses)
-
-        chunk_points = await self.count_source_chunk_points_exact(collection_name, source, chat_id)
-
         async with self._get_session() as session:
             collection_result = await session.run(
                 cast(
@@ -4636,6 +4638,92 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             collection_record = await collection_result.single()
             collection_present = bool(collection_record["present"]) if collection_record else False
 
+            duplicate_result = await session.run(
+                cast(
+                    LiteralString,
+                    """
+                    MATCH (e:Entity {tenant_id: $tenant_id})
+                    WITH toLower(trim(e.name)) AS normalized, count(e) AS entities
+                    WHERE entities > 1
+                    RETURN count(*) AS count
+                    """,
+                ),
+                tenant_id=self.agent_id,
+            )
+            duplicate_record = await duplicate_result.single()
+            duplicate_entities = int(duplicate_record["count"]) if duplicate_record else 0
+
+            orphan_result = await session.run(
+                cast(
+                    LiteralString,
+                    """
+                    MATCH (e:Entity {tenant_id: $tenant_id})
+                    WHERE NOT (e)<-[:MENTIONS]-()
+                    RETURN count(e) AS count
+                    """,
+                ),
+                tenant_id=self.agent_id,
+            )
+            orphan_record = await orphan_result.single()
+            orphan_entities = int(orphan_record["count"]) if orphan_record else 0
+
+            document_index_dims = await self._get_index_dimensions(session, names["index"])
+            entity_index_dims = await self._get_index_dimensions(session, names["entity_index"])
+
+        context = {
+            "collection_name": collection_name,
+            "stored_generation": stored_gen,
+            "handler_generation": handler_gen,
+            "generation_matches": stored_gen == handler_gen,
+            "names": names,
+            "collection_present": collection_present,
+            "duplicate_entities": duplicate_entities,
+            "orphan_entities": orphan_entities,
+            "document_index_dimensions": document_index_dims,
+            "entity_index_dimensions": entity_index_dims,
+        }
+        cache[key] = (now + DIAGNOSE_CONTEXT_TTL_SECONDS, context)
+        return context
+
+    async def diagnose_source(
+        self,
+        source: str,
+        collection_name: str,
+        chat_id: str | None,
+        phase_id: str,
+        embedder_size: int,
+        context: dict | None = None,
+    ) -> dict:
+        """Read-only diagnostic of the graph artifacts of one source.
+
+        Counts the source's chunk points and Document nodes, the documents and
+        entities missing the current-generation embedding, the tenant-mismatched
+        MENTIONS/RELATED_TO/SIMILAR_TO edges, the Collection/BELONGS_TO presence,
+        the document/entity vector index presence and dimensions, and the stored vs
+        handler generation. Every query is parameterized and bounded by the
+        source/tenant; nothing is written and the Epoch is never created.
+
+        Tenant-wide checks (duplicate/orphan entities, indexes, Collection
+        presence, generation) come from :meth:`diagnose_agent_context`, computed
+        once per agent/collection/generation and passed in by the phases; a
+        standalone call builds the context itself.
+        """
+        await self._ensure_connected()
+        if context is None or context.get("collection_name") != collection_name:
+            context = await self.diagnose_agent_context(collection_name)
+        stored_gen = context["stored_generation"]
+        handler_gen = context["handler_generation"]
+        names = context["names"]
+        embedding_prop = names["embedding_prop"]
+        entity_embedding_prop = names["entity_embedding_prop"]
+        relation = names["relation"]
+
+        clauses, params = self._diagnose_source_filter(source, chat_id)
+        where = " AND ".join(clauses)
+
+        chunk_points = await self.count_source_chunk_points_exact(collection_name, source, chat_id)
+
+        async with self._get_session() as session:
             docs_result = await session.run(
                 cast(
                     LiteralString,
@@ -4739,38 +4827,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             similar_record = await similar_result.single()
             similar_to_dangling = int(similar_record["count"]) if similar_record else 0
 
-            duplicate_result = await session.run(
-                cast(
-                    LiteralString,
-                    """
-                    MATCH (e:Entity {tenant_id: $tenant_id})
-                    WITH toLower(trim(e.name)) AS normalized, count(e) AS entities
-                    WHERE entities > 1
-                    RETURN count(*) AS count
-                    """,
-                ),
-                tenant_id=self.agent_id,
-            )
-            duplicate_record = await duplicate_result.single()
-            duplicate_entities = int(duplicate_record["count"]) if duplicate_record else 0
-
-            orphan_result = await session.run(
-                cast(
-                    LiteralString,
-                    """
-                    MATCH (e:Entity {tenant_id: $tenant_id})
-                    WHERE NOT (e)<-[:MENTIONS]-()
-                    RETURN count(e) AS count
-                    """,
-                ),
-                tenant_id=self.agent_id,
-            )
-            orphan_record = await orphan_result.single()
-            orphan_entities = int(orphan_record["count"]) if orphan_record else 0
-
-            document_index_dims = await self._get_index_dimensions(session, names["index"])
-            entity_index_dims = await self._get_index_dimensions(session, names["entity_index"])
-
+        document_index_dims = context["document_index_dimensions"]
+        entity_index_dims = context["entity_index_dimensions"]
         return {
             "source": source,
             "collection_name": collection_name,
@@ -4787,9 +4845,9 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             "mentions_dangling": mentions_dangling,
             "related_to_dangling": related_to_dangling,
             "similar_to_dangling": similar_to_dangling,
-            "duplicate_entities": duplicate_entities,
-            "orphan_entities": orphan_entities,
-            "collection_present": collection_present,
+            "duplicate_entities": context["duplicate_entities"],
+            "orphan_entities": context["orphan_entities"],
+            "collection_present": context["collection_present"],
             "belongs_to_present": belongs_to_present,
             "belongs_to_missing": belongs_to_missing,
             "document_index_present": document_index_dims is not None,
