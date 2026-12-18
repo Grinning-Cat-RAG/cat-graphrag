@@ -65,6 +65,11 @@ LLM_CALL_TIMEOUT_DEFAULT_SECONDS = 180.0
 #: change invalidates it immediately; the TTL bounds staleness of the rest.
 DIAGNOSE_CONTEXT_TTL_SECONDS = 60.0
 
+#: TTL of the per-source diagnostic result cache (seconds). The spaCy and
+#: concept phases diagnose the same source back-to-back; sharing the result
+#: halves the per-source Cypher work without making a refresh stale for long.
+DIAGNOSE_SOURCE_TTL_SECONDS = 10.0
+
 
 def llm_call_timeout_seconds() -> float:
     """Wall-clock deadline for one structured LLM extraction call.
@@ -523,6 +528,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         self._query_cache: Dict[str, Dict[str, str]] = {}
         # Tenant-wide diagnostic context cache: (agent, collection, generation) -> (expires_at, context).
         self._diagnose_context_cache: Dict[Tuple[str, str, str], Tuple[float, Dict[str, Any]]] = {}
+        # Per-source diagnostic result cache: (source, collection, chat_id, generation) -> (expires_at, data).
+        self._diagnose_source_cache: Dict[Tuple[str, str, Optional[str], str], Tuple[float, Dict[str, Any]]] = {}
 
         # Initialize entity extractor
         self._entity_extractor: Optional[EntityExtractor] = EntityExtractor(
@@ -4693,6 +4700,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         phase_id: str,
         embedder_size: int,
         context: dict | None = None,
+        refresh: bool = False,
     ) -> dict:
         """Read-only diagnostic of the graph artifacts of one source.
 
@@ -4717,6 +4725,19 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         embedding_prop = names["embedding_prop"]
         entity_embedding_prop = names["entity_embedding_prop"]
         relation = names["relation"]
+
+        source_cache = getattr(self, "_diagnose_source_cache", None)
+        if source_cache is None:
+            source_cache = {}
+            self._diagnose_source_cache = source_cache
+        cache_key = (source, collection_name, chat_id, stored_gen)
+        now = time.monotonic()
+        cached = source_cache.get(cache_key)
+        if not refresh and cached is not None and cached[0] > now:
+            result = dict(cached[1])
+            result["phase_id"] = phase_id
+            result["embedder_size"] = embedder_size
+            return result
 
         clauses, params = self._diagnose_source_filter(source, chat_id)
         where = " AND ".join(clauses)
@@ -4761,17 +4782,30 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 int(missing_docs_record["count"]) if missing_docs_record else 0
             )
 
-            missing_entities_result = await session.run(
-                cast(
-                    LiteralString,
-                    f"""
+            if belongs_to_missing == 0:
+                # Start from the Collection (unique index) instead of scanning
+                # every Document of the tenant; fall back to the Document scan
+                # when some source Documents are unlinked so they are not missed.
+                missing_entities_query = f"""
+                    MATCH (c:Collection {{name: $collection_name, tenant_id: $tenant_id}})<-[:BELONGS_TO]-(d:Document)
+                    WHERE {where}
+                    WITH d
+                    MATCH (d)-[:MENTIONS]->(e:Entity {{tenant_id: $tenant_id}})
+                    WHERE (e.{entity_embedding_prop} IS NULL OR size(e.{entity_embedding_prop}) = 0)
+                    RETURN count(DISTINCT e) AS count
+                    """
+                missing_entities_params = {"collection_name": collection_name, **params}
+            else:
+                missing_entities_query = f"""
                     MATCH (d:Document {{tenant_id: $tenant_id}})-[:MENTIONS]->(e:Entity {{tenant_id: $tenant_id}})
                     WHERE {where}
                       AND (e.{entity_embedding_prop} IS NULL OR size(e.{entity_embedding_prop}) = 0)
                     RETURN count(DISTINCT e) AS count
-                    """,
-                ),
-                **params,
+                    """
+                missing_entities_params = params
+            missing_entities_result = await session.run(
+                cast(LiteralString, missing_entities_query),
+                **missing_entities_params,
             )
             missing_entities_record = await missing_entities_result.single()
             entities_without_embedding = (
@@ -4829,7 +4863,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
 
         document_index_dims = context["document_index_dimensions"]
         entity_index_dims = context["entity_index_dimensions"]
-        return {
+        result = {
             "source": source,
             "collection_name": collection_name,
             "chat_id": chat_id,
@@ -4857,6 +4891,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             "document_index_name": names["index"],
             "entity_index_name": names["entity_index"],
         }
+        source_cache[cache_key] = (now + DIAGNOSE_SOURCE_TTL_SECONDS, dict(result))
+        return result
 
     async def diagnose_source_points(
         self,

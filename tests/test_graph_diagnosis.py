@@ -902,6 +902,40 @@ if __name__ == "__main__":
         assert count("RETURN count(c) > 0 AS present") == 1
         assert session.write_queries == []
 
+    async def test_diagnose_source_result_is_reused_across_phases():
+        state = make_state()
+        handler, session = make_diagnosis_handler(state)
+        context = await handler.diagnose_agent_context("declarative")
+        first = await handler.diagnose_source(
+            "doc.txt", "declarative", None, "graph_spacy_extraction", 1024,
+            context=context,
+        )
+        source_queries_after_first = sum(
+            1 for _q, p in session.queries if "source_frag" in p
+        )
+        second = await handler.diagnose_source(
+            "doc.txt", "declarative", None, "graph_llm_extraction", 512,
+            context=context,
+        )
+        source_queries_after_second = sum(
+            1 for _q, p in session.queries if "source_frag" in p
+        )
+        assert source_queries_after_first > 0
+        assert source_queries_after_second == source_queries_after_first
+        assert second["phase_id"] == "graph_llm_extraction"
+        assert second["embedder_size"] == 512
+        assert second["documents"] == first["documents"]
+        refreshed = await handler.diagnose_source(
+            "doc.txt", "declarative", None, "graph_llm_extraction", 512,
+            context=context, refresh=True,
+        )
+        source_queries_after_refresh = sum(
+            1 for _q, p in session.queries if "source_frag" in p
+        )
+        assert source_queries_after_refresh == source_queries_after_first * 2
+        assert refreshed["documents"] == first["documents"]
+        assert session.write_queries == []
+
     # ── write detector red/green proof ──────────────────────────────────────
     async def test_write_detector_rejects_writes():
         session = DiagnosisSession(make_state())
