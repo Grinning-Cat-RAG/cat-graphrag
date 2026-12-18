@@ -2349,13 +2349,15 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         # Remove MENTIONS edges from each doc to Technology entities that are no
         # longer matched by the current patterns. Membership-aware: entities
         # whose primary type is TECHNOLOGY OR whose types[] already carry
-        # TECHNOLOGY are touched — merged concept-owned tech nodes included;
-        # other entity types (and their MENTIONS) are preserved.
+        # TECHNOLOGY are touched, but ONLY tech-owned untagged nodes
+        # (concept_gen IS NULL); concept-owned nodes (concept_gen set) keep
+        # their MENTIONS. Other entity types (and their MENTIONS) are preserved.
         delete_stale_mentions_query = """
         UNWIND $doc_terms AS d
         MATCH (doc:Document {id: d.doc_id, tenant_id: $tenant_id})
         MATCH (doc)-[r:MENTIONS]->(e:Entity {tenant_id: $tenant_id})
         WHERE (e.type = 'TECHNOLOGY' OR 'TECHNOLOGY' IN e.types)
+          AND e.concept_gen IS NULL
           AND NOT e.id IN d.entity_ids
         DELETE r
         """
@@ -5640,12 +5642,14 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         """Deferred GC of concept nodes superseded by a generation flip.
 
         Removes Entity nodes that ``_flip_concept_gen`` marked
-        ``concept_gen_active = false`` AND that no Document MENTIONS anymore.
-        The ``NOT (e)<-[:MENTIONS]-()`` guard protects shared spaCy nodes: an
-        entity that ``_store_concept_relations`` tagged and that NER later
-        picked up keeps its MENTIONS edge and is never deleted (Metis B2).
-        Runs in one plain ``session.run`` under the write semaphore — safe to
-        schedule right after the flip, never blocks the read path.
+        ``concept_gen_active = false``. Only concept-owned nodes carry the
+        ``concept_gen`` / ``concept_gen_active`` tags; spaCy adoption removes
+        both tags, so untagged NER nodes are never matched here. MENTIONS no
+        longer protect stale concept-owned nodes: concept entities now carry
+        MENTIONS from their producing documents, so guarding on
+        ``NOT (e)<-[:MENTIONS]-()`` would prevent stale concepts from being
+        collected. Runs in one plain ``session.run`` under the write semaphore
+        — safe to schedule right after the flip, never blocks the read path.
         """
         await self._ensure_connected()
         async with self._neo4j_write_semaphore:
@@ -5875,6 +5879,15 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         SET e.metadata = $metadata
         """
 
+        # Every resolved concept entity id written by this call (concepts and
+        # relation endpoints) receives MENTIONS + PROVENANCE from the producing
+        # documents in one idempotent query after the writes.
+        concept_ids: set[str] = set()
+        # Resolved concept entity id -> normalized name, used to embed concept
+        # entities when entity embeddings are enabled (same contract as spaCy
+        # entities: the doctor's entity_embedding_missing check counts them).
+        concept_names: dict[str, str] = {}
+
         async with self._get_session() as session:
             # Concepts first: identity-first endpoint resolution so a concept
             # whose normalized name matches an existing Entity node (e.g. a
@@ -5886,6 +5899,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 ctype, c_enum = self._resolve_concept_entity_type(c.get("type"))
                 c_name = _normalize_entity_name(ctext)
                 c_id = EntityExtractor.get_entity_hash(c_name, c_enum, tenant_id)
+                concept_ids.add(c_id)
+                concept_names[c_id] = c_name
 
                 async def _write_concept(tx, c_id=c_id, c_name=c_name, ctype=ctype):
                     md_result = await tx.run(
@@ -5951,6 +5966,10 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                     object_id = EntityExtractor.get_entity_hash(
                         object_name, o_enum, tenant_id
                     )
+                    concept_ids.add(subject_id)
+                    concept_ids.add(object_id)
+                    concept_names[subject_id] = subject_name
+                    concept_names[object_id] = object_name
 
                     async def _write_relation(tx, subject_id=subject_id, object_id=object_id):
                         md_result = await tx.run(
@@ -6060,36 +6079,78 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                         lambda: session.execute_write(_write_relation),
                         operation="store concept relations",
                     )
-
-                    # PROVENANCE edges from every producing document to both
-                    # concept entities (concepts carry no MENTIONS edges, so
-                    # the provenance is what makes them deletable). Resolves by
-                    # the RESOLVED endpoint id, not the raw name, so the
-                    # deletion cascade always lands on the surviving node.
-                    if document_ids:
-                        await with_transient_retry(
-                            lambda: session.run(
-                                """
-                            UNWIND $doc_ids AS did
-                            MATCH (d:Document {id: did, tenant_id: $tenant_id})
-                            MATCH (s:Entity {id: $subject_id, tenant_id: $tenant_id})
-                            MATCH (t:Entity {id: $object_id, tenant_id: $tenant_id})
-                            MERGE (d)-[:PROVENANCE]->(s)
-                            MERGE (d)-[:PROVENANCE]->(t)
-                            """,
-                                doc_ids=document_ids,
-                                tenant_id=tenant_id,
-                                subject_id=subject_id,
-                                object_id=object_id,
-                            ),
-                            operation="store concept relations",
-                        )
                 except Exception as e:
                     log.warning(
                         f"[GraphRAG] Failed to store relation "
                         f"'{rel.get('origin')} -[{rel.get('type')}]-> {rel.get('destination')}': {e}"
                     )
                     raise
+
+            # MENTIONS + PROVENANCE from every producing document to every
+            # resolved concept entity (standalone concepts and relation
+            # endpoints alike). Resolves by the RESOLVED entity id, not the raw
+            # name, so the deletion cascade always lands on the surviving node.
+            # Sorted ids keep the query text deterministic across runs.
+            if document_ids and concept_ids:
+                entity_ids = sorted(concept_ids)
+                await with_transient_retry(
+                    lambda: session.run(
+                        """
+                        UNWIND $doc_ids AS did
+                        MATCH (d:Document {id: did, tenant_id: $tenant_id})
+                        UNWIND $entity_ids AS eid
+                        MATCH (e:Entity {id: eid, tenant_id: $tenant_id})
+                        MERGE (d)-[m:MENTIONS]->(e)
+                        ON CREATE SET m.created_at = datetime(), m.confidence = 0.0
+                        ON MATCH SET m.last_seen = datetime()
+                        MERGE (d)-[:PROVENANCE]->(e)
+                        SET e.tracked_by_provenance = true
+                        """,
+                        doc_ids=document_ids,
+                        tenant_id=tenant_id,
+                        entity_ids=entity_ids,
+                    ),
+                    operation="store concept relations",
+                )
+
+            # Embed concept entities when entity embeddings are enabled, so
+            # concept nodes carry the same entity_embedding_{gen} property as
+            # spaCy entities. Never overwrite an existing embedding.
+            if self._enable_entity_embeddings and concept_names:
+                if self._embedder is None:
+                    await self._refresh_system_embedder()
+                if self._embedder is not None:
+                    try:
+                        from cat.rabbit_hole import run_in_ingestion_executor
+
+                        entity_ids = sorted(concept_names)
+                        names = [concept_names[eid] for eid in entity_ids]
+                        vectors = await run_in_ingestion_executor(
+                            self._embedder.embed_documents, names
+                        )
+                        embeddings = [
+                            {"id": eid, "embedding": emb}
+                            for eid, emb in zip(entity_ids, vectors)
+                            if self._is_valid_vector(emb)
+                        ]
+                        if embeddings:
+                            entity_embedding_prop = self._names["entity_embedding_prop"]
+                            await with_transient_retry(
+                                lambda: session.run(
+                                    f"""
+                                    UNWIND $embeddings AS emb
+                                    MATCH (e:Entity {{id: emb.id, tenant_id: $tenant_id}})
+                                    SET e.{entity_embedding_prop} = coalesce(e.{entity_embedding_prop}, emb.embedding)
+                                    """,
+                                    embeddings=embeddings,
+                                    tenant_id=tenant_id,
+                                ),
+                                operation="store concept entity embeddings",
+                            )
+                    except Exception as emb_err:
+                        log.warning(
+                            f"[GraphRAG] Concept entity embedding skipped: {emb_err}"
+                        )
 
 
 DEFAULT_CONCEPT_DEFINITIONS = """## Concept types (assign each extracted concept exactly one type)
@@ -6233,7 +6294,7 @@ RETURN hit LIMIT 1
 """
 CONCEPT_GC_STALE_QUERY = """
 MATCH (e:Entity {tenant_id: $tenant_id})
-WHERE e.concept_gen_active = false AND NOT (e)<-[:MENTIONS]-()
+WHERE e.concept_gen_active = false
 DETACH DELETE e
 """
 

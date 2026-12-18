@@ -182,7 +182,7 @@ if __name__ == "__main__":
             MATCH (a:Document {id: $a, tenant_id: $tenant_id}), (b:Document {id: $b, tenant_id: $tenant_id})
             MERGE (a)-[:SIMILAR_TO_TEST]-(b)
         """, a=ids[0], b=ids[1])
-        # LLM-owned: concept_gen-tagged entities + RELATED_TO, PROVENANCE
+        # LLM-owned: concept_gen-tagged entities + RELATED_TO, MENTIONS + PROVENANCE
         await run(handler, """
             MERGE (c:Entity {id: $cid, tenant_id: $tenant_id}) SET c.name = 'ConceptEntity', c.concept_gen = $gen, c.tracked_by_provenance = true
             MERGE (o:Entity {id: $oid, tenant_id: $tenant_id}) SET o.name = 'ConceptOther', o.concept_gen = $gen, o.tracked_by_provenance = true
@@ -190,6 +190,8 @@ if __name__ == "__main__":
             WITH c, o
             UNWIND $doc_ids AS did
             MATCH (d:Document {id: did, tenant_id: $tenant_id})
+            MERGE (d)-[:MENTIONS]->(c)
+            MERGE (d)-[:MENTIONS]->(o)
             MERGE (d)-[:PROVENANCE]->(c)
             MERGE (d)-[:PROVENANCE]->(o)
         """, cid=f"{TENANT}:ConceptEntity", oid=f"{TENANT}:ConceptOther", gen=gen, doc_ids=ids)
@@ -205,8 +207,19 @@ if __name__ == "__main__":
         assert not await exists(f"{TENANT}:ConceptEntity"), "the LLM purge kept a concept entity"
         assert not await exists(f"{TENANT}:ConceptOther"), "the LLM purge kept an orphan concept endpoint"
         assert not await related(f"{TENANT}:ConceptEntity"), "the LLM purge kept a concept relation"
+        assert not await run(
+            handler,
+            "MATCH (:Document {tenant_id: $tenant_id})-[r:MENTIONS]->(e:Entity {tenant_id: $tenant_id}) "
+            "WHERE e.id IN $ids RETURN r",
+            ids=[f"{TENANT}:ConceptEntity", f"{TENANT}:ConceptOther"],
+        ), "the LLM purge kept a concept MENTIONS edge"
         assert await exists(f"{TENANT}:SpacyEntity"), "the LLM purge removed a spaCy entity"
         assert await related(f"{TENANT}:SpacyEntity"), "the LLM purge removed a spaCy relation"
+        assert await run(
+            handler,
+            "MATCH (:Document {tenant_id: $tenant_id})-[r:MENTIONS]->(e:Entity {id: $eid, tenant_id: $tenant_id}) RETURN r",
+            eid=f"{TENANT}:SpacyEntity",
+        ), "the LLM purge removed a spaCy MENTIONS edge"
         assert await run(handler, "MATCH (:Document {tenant_id: $tenant_id})-[r:SIMILAR_TO_TEST]-() RETURN r"), \
             "the LLM purge removed a similarity edge"
 
@@ -355,6 +368,68 @@ if __name__ == "__main__":
                                    "RETURN r.concept_gen AS gen, r.concept_gen_active AS active")
         assert [(r["gen"], r["active"]) for r in edges] == [("gen-b", None)], [dict(r) for r in edges]
 
+    async def test_concept_store_writes_mentions_and_provenance(handler):
+        """_store_concept_relations writes MENTIONS + PROVENANCE from every producing document to every
+        concept entity: concepts, relation endpoints (even outside the concepts list) and standalone ones."""
+        ids = await add_points(handler, gf.DECLARATIVE, "concepts.pdf", 2)
+        payload = {
+            "concepts": [
+                {"text": "Alpha", "type": "DEFINITION"},
+                {"text": "Standalone", "type": "DEFINITION"},
+            ],
+            "relations": [
+                {"origin": "Alpha", "destination": "Gamma", "type": "LINKS", "text": "links"},
+            ],
+        }
+        await handler._store_concept_relations(
+            TENANT, payload, source="concepts.pdf", document_ids=ids, concept_gen="gen-m",
+        )
+        rows = await run(
+            handler,
+            """
+            MATCH (e:Entity {tenant_id: $tenant_id})
+            WHERE e.name IN $names
+            RETURN e.name AS name,
+                   [(d:Document {tenant_id: $tenant_id})-[:MENTIONS]->(e) | d.id] AS mentions,
+                   [(d:Document {tenant_id: $tenant_id})-[:PROVENANCE]->(e) | d.id] AS provenance
+            """,
+            names=["alpha", "gamma", "standalone"],
+        )
+        by_name = {r["name"]: r for r in rows}
+        assert set(by_name) == {"alpha", "gamma", "standalone"}, by_name
+        for name in ("alpha", "gamma", "standalone"):
+            assert sorted(by_name[name]["mentions"]) == sorted(ids), (name, by_name[name])
+            assert sorted(by_name[name]["provenance"]) == sorted(ids), (name, by_name[name])
+
+    async def test_gc_deletes_stale_concept_with_mentions_keeps_spacy(handler):
+        """GC deletes a stale concept-owned node even when it has MENTIONS; an untagged spaCy node with
+        MENTIONS is never matched by the concept GC."""
+        ids = await add_points(handler, gf.DECLARATIVE, "gc.pdf", 1)
+        await run(
+            handler,
+            """
+            MERGE (c:Entity {id: $cid, tenant_id: $tenant_id})
+            SET c.name = 'StaleConcept', c.concept_gen = 'old-gen', c.concept_gen_active = false
+            MERGE (s:Entity {id: $sid, tenant_id: $tenant_id})
+            SET s.name = 'SpacyNode'
+            WITH c, s
+            UNWIND $doc_ids AS did
+            MATCH (d:Document {id: did, tenant_id: $tenant_id})
+            MERGE (d)-[:MENTIONS]->(c)
+            MERGE (d)-[:MENTIONS]->(s)
+            """,
+            cid=f"{TENANT}:StaleConcept", sid=f"{TENANT}:SpacyNode", doc_ids=ids,
+        )
+        await handler._gc_stale_concept_nodes(TENANT)
+        assert not await run(
+            handler, "MATCH (e:Entity {id: $eid, tenant_id: $tenant_id}) RETURN e",
+            eid=f"{TENANT}:StaleConcept",
+        ), "stale concept-owned node with MENTIONS survived the GC"
+        assert await run(
+            handler, "MATCH (e:Entity {id: $eid, tenant_id: $tenant_id}) RETURN e",
+            eid=f"{TENANT}:SpacyNode",
+        ), "untagged spaCy node with MENTIONS was deleted by the concept GC"
+
     async def relate(handler, doc_ids, key, a="A", b="B"):
         """A RELATED_TO between two entities mentioned by the documents, written by the real source-graph writer with
         the provenance ``key``."""
@@ -457,6 +532,8 @@ if __name__ == "__main__":
             test_purge_is_scoped_to_collection_and_chat, test_phase_scoped_purge, test_points_read_once_across_pages,
             test_wipe_tenant_graph, test_verify_graph_checks, test_stored_metadata_are_the_callers,
             test_stale_visible_concepts, test_a_concept_found_again_survives_the_flip,
+            test_concept_store_writes_mentions_and_provenance,
+            test_gc_deletes_stale_concept_with_mentions_keeps_spacy,
             test_provenance_is_scoped_by_kb_and_chat, test_concepts_and_backfill_key_by_the_chat,
             test_source_files_are_scoped_by_kb_and_chat,
         )

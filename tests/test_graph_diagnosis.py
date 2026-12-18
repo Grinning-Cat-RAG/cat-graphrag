@@ -116,6 +116,12 @@ if __name__ == "__main__":
             if "toLower(trim(e.name))" in q:
                 return FakeResult([{"count": s.get("duplicate_entities", 0)}])
             if "NOT (e)<-[:MENTIONS]-()" in q:
+                if "entities" in s:
+                    # Tiny in-memory evaluation of the orphan predicate: an
+                    # entity is an orphan iff it has no incoming MENTIONS edge.
+                    return FakeResult([{
+                        "count": sum(1 for e in s["entities"] if not e.get("mentions")),
+                    }])
                 return FakeResult([{"count": s.get("orphan_entities", 0)}])
             if "SHOW INDEXES" in q:
                 gen = s.get("stored_generation") or "v1"
@@ -367,6 +373,30 @@ if __name__ == "__main__":
         ]
         assert len(tenant_queries) == 2
         assert all(p == {"tenant_id": "tenant1"} for p in tenant_queries)
+
+    async def test_diagnose_source_concepts_with_mentions_not_orphans():
+        """Concept entities that carry MENTIONS are not orphans; the orphan
+        query filters only on the missing MENTIONS edge, never on concept tags."""
+        state = make_state(
+            entities=[
+                {"name": "concept-with-mentions", "concept_gen": "gen1", "mentions": ["doc1"]},
+                {"name": "spacy-with-mentions", "mentions": ["doc1"]},
+                {"name": "concept-without-mentions", "concept_gen": "gen1", "mentions": []},
+            ],
+        )
+        handler, session = make_diagnosis_handler(state)
+        diag = await handler.diagnose_source(
+            "doc.txt", "declarative", None, "graph_spacy_extraction", 1024,
+        )
+        assert diag["orphan_entities"] == 1
+        orphan_queries = [
+            q for q, _ in session.queries if "NOT (e)<-[:MENTIONS]-()" in q
+        ]
+        assert len(orphan_queries) == 1
+        assert "concept_gen" not in orphan_queries[0], (
+            "the orphan check must not special-case concept entities"
+        )
+        assert session.write_queries == []
 
     async def test_diagnose_source_fresh_handler_no_epoch_mismatch():
         state = make_state(stored_generation="v2")

@@ -262,7 +262,8 @@ if __name__ == "__main__":
 
 
     async def _scenario_d(mod, db, tenant, uri, user, password, database):
-        """Tech-refresh membership + prune guard: PROVENANCE-tracked concept node survives."""
+        """Tech-refresh membership + prune guard: PROVENANCE-tracked concept node survives and keeps its
+        concept-owned MENTIONS; a tech-owned node with a stale MENTIONS edge is pruned."""
         handler, _close = _scoped_handler(mod, tenant, uri, user, password, database)
         try:
             rag_id = _entity_hash(mod, "rag", tenant)
@@ -279,7 +280,7 @@ if __name__ == "__main__":
             )
             await db.run(
                 "CREATE (a:Entity {tenant_id: $t, id: $aid, name: 'rag', "
-                "type: 'CONCEPT', types: ['CONCEPT'], metadata: $ameta}), "
+                "type: 'CONCEPT', types: ['CONCEPT'], concept_gen: 'gen1', metadata: $ameta}), "
                 "(b:Entity {tenant_id: $t, id: $bid, name: 'oldtool', "
                 "type: 'TECHNOLOGY', types: ['TECHNOLOGY'], metadata: $bmeta})",
                 t=tenant, aid=rag_id, bid=old_id,
@@ -324,7 +325,7 @@ if __name__ == "__main__":
                 "MATCH (:Document {id:'doc2', tenant_id: $t})-[:MENTIONS]->"
                 "(:Entity {id: $id, tenant_id: $t}) RETURN count(*) AS c",
                 "c", t=tenant, id=rag_id,
-            ) == 0, "stale MENTIONS edge must be deleted"
+            ) == 1, "concept-owned MENTIONS edge must survive the refresh"
             assert await db.scalar(
                 "MATCH (:Document {id:'doc1', tenant_id: $t})-[:PROVENANCE]->"
                 "(:Entity {id: $id, tenant_id: $t}) RETURN count(*) AS c",

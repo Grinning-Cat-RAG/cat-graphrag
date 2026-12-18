@@ -393,6 +393,7 @@ class _RecordingTx:
 
     async def run(self, query, **params):
         self._session.queries.append(str(query))
+        self._session.calls.append((str(query), params))
         return _EmptyResult()
 
 
@@ -401,9 +402,11 @@ class _RecordingSession:
 
     def __init__(self):
         self.queries = []
+        self.calls = []
 
     async def run(self, query, **params):
         self.queries.append(str(query))
+        self.calls.append((str(query), params))
         return _EmptyResult()
 
     async def execute_write(self, fn):
@@ -477,10 +480,127 @@ def test_concept_store_rerun_issues_identical_merge_queries():
     # Entity / edge / provenance writes are MERGE-based.
     assert "MERGE (z:Entity" in all_queries
     assert "MERGE (s)-[r:RELATED_TO" in all_queries
-    assert "MERGE (d)-[:PROVENANCE]->(s)" in all_queries
+    # Unified concept write: MENTIONS + PROVENANCE from every producing doc.
+    assert "MERGE (d)-[m:MENTIONS]->(e)" in all_queries
+    assert "MERGE (d)-[:PROVENANCE]->(e)" in all_queries
+    # The old per-relation PROVENANCE-only write is gone.
+    assert "MERGE (d)-[:PROVENANCE]->(s)" not in all_queries
     # The weight write is idempotent: no `+ 0.5` accumulation on re-run.
     assert "SET r.weight = coalesce(r.weight, 1.0)" in all_queries
     assert "coalesce(r.weight, 1.0) + 0.5" not in all_queries
+
+
+def test_concept_store_standalone_concept_gets_mentions_and_provenance():
+    """A concept with no relation still gets MENTIONS + PROVENANCE from the
+    producing documents through the unified write (its id is in the params)."""
+    from catgraphrag_phase import graphrag_handler
+
+    handler = _make_handler()
+    handler.agent_id = "agent_test"
+
+    relations = {
+        "concepts": [
+            {"type": "CONCEPT", "text": "Standalone", "_norm": "standalone"},
+        ],
+        "relations": [],
+    }
+
+    rec = _RecordingSession()
+    with _capture_session(handler, rec):
+        asyncio.run(handler._store_concept_relations(
+            "agent_test",
+            relations,
+            source="file.pdf",
+            document_ids=["doc1"],
+            concept_gen="gen_abc",
+        ))
+
+    unified = [
+        (query, params) for query, params in rec.calls
+        if "MERGE (d)-[m:MENTIONS]->(e)" in query
+        and "MERGE (d)-[:PROVENANCE]->(e)" in query
+    ]
+    assert len(unified) == 1, f"expected one unified concept write, got {len(unified)}"
+    query, params = unified[0]
+    assert "MERGE (d)-[m:MENTIONS]->(e)" in query
+    assert "MERGE (d)-[:PROVENANCE]->(e)" in query
+    expected_id = graphrag_handler.EntityExtractor.get_entity_hash(
+        "standalone", graphrag_handler.EntityType.CONCEPT, "agent_test"
+    )
+    assert params["entity_ids"] == [expected_id], params
+    assert params["doc_ids"] == ["doc1"], params
+    assert params["tenant_id"] == "agent_test", params
+
+
+def test_concept_store_embeds_concept_entities_when_enabled():
+    """T9: with enable_entity_embeddings, every resolved concept entity
+    (concepts and relation endpoints) gets the current entity_embedding_{gen}
+    property, without overwriting an existing embedding."""
+    from catgraphrag_phase import graphrag_handler
+
+    handler = _make_handler()
+    handler.agent_id = "agent_test"
+    handler._enable_entity_embeddings = True
+    handler._names = {"entity_embedding_prop": "entity_embedding_v1"}
+
+    embedded_names = []
+
+    class _FakeEmbedder:
+        async def embed_documents(self, names):
+            embedded_names.extend(names)
+            return [[1.0, 0.0] for _ in names]
+
+    handler._embedder = _FakeEmbedder()
+
+    relations = {
+        "concepts": [
+            {"type": "CONCEPT", "text": "Overfitting", "_norm": "overfitting"},
+        ],
+        "relations": [
+            {
+                "type": "CAUSES",
+                "origin": "Overfitting",
+                "destination": "Generalization",
+                "text": "Overfitting causes poor generalization",
+            },
+        ],
+    }
+
+    async def _run_in_ingestion_executor(func, *args, **kwargs):
+        return await func(*args, **kwargs)
+
+    rabbit_hole = types.ModuleType("cat.rabbit_hole")
+    rabbit_hole.run_in_ingestion_executor = _run_in_ingestion_executor
+
+    rec = _RecordingSession()
+    with patch.dict(sys.modules, {"cat.rabbit_hole": rabbit_hole}), \
+         _capture_session(handler, rec):
+        asyncio.run(handler._store_concept_relations(
+            "agent_test",
+            relations,
+            source="file.pdf",
+            document_ids=["doc1"],
+            concept_gen="gen_abc",
+        ))
+
+    assert sorted(embedded_names) == ["generalization", "overfitting"], embedded_names
+
+    embedding_calls = [
+        (query, params) for query, params in rec.calls
+        if "UNWIND $embeddings AS emb" in query
+    ]
+    assert len(embedding_calls) == 1, f"expected one embedding write, got {len(embedding_calls)}"
+    query, params = embedding_calls[0]
+    assert "SET e.entity_embedding_v1 = coalesce(e.entity_embedding_v1, emb.embedding)" in query
+    assert params["tenant_id"] == "agent_test", params
+    expected_ids = sorted(
+        graphrag_handler.EntityExtractor.get_entity_hash(
+            name, graphrag_handler.EntityType.CONCEPT, "agent_test"
+        )
+        for name in ("overfitting", "generalization")
+    )
+    assert sorted(e["id"] for e in params["embeddings"]) == expected_ids, params
+    assert all(e["embedding"] == [1.0, 0.0] for e in params["embeddings"]), params
 
 
 def test_similar_rel_query_is_merge_based():
@@ -574,6 +694,8 @@ def main():
         test_wipe_tenant_graph_data_skips_without_config,
         test_wipe_tenant_graph_data_wipes_tenant,
         test_concept_store_rerun_issues_identical_merge_queries,
+        test_concept_store_standalone_concept_gets_mentions_and_provenance,
+        test_concept_store_embeds_concept_entities_when_enabled,
         test_similar_rel_query_is_merge_based,
         test_derived_graph_writes_are_merge_based,
         test_spacy_batch_query_keeps_concept_gen_removal,
