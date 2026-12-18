@@ -4791,6 +4791,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                     WHERE {where}
                     WITH d
                     MATCH (d)-[:MENTIONS]->(e:Entity {{tenant_id: $tenant_id}})
+                    WITH DISTINCT e
                     WHERE (e.{entity_embedding_prop} IS NULL OR size(e.{entity_embedding_prop}) = 0)
                     RETURN count(DISTINCT e) AS count
                     """
@@ -4799,7 +4800,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 missing_entities_query = f"""
                     MATCH (d:Document {{tenant_id: $tenant_id}})-[:MENTIONS]->(e:Entity {{tenant_id: $tenant_id}})
                     WHERE {where}
-                      AND (e.{entity_embedding_prop} IS NULL OR size(e.{entity_embedding_prop}) = 0)
+                    WITH DISTINCT e
+                    WHERE (e.{entity_embedding_prop} IS NULL OR size(e.{entity_embedding_prop}) = 0)
                     RETURN count(DISTINCT e) AS count
                     """
                 missing_entities_params = params
