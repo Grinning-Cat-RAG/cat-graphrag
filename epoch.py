@@ -300,11 +300,40 @@ class EpochMixin:
             """
 
         if key.startswith("get_all_tenant_points:"):
-            where_str = key.split(":", 1)[1]
+            rest = key.split(":", 1)[1]
+            if rest.startswith("novec:"):
+                where_str = rest.split(":", 1)[1]
+                return f"""
+                MATCH (c:Collection)<-[:BELONGS_TO]-(d:Document)
+                WHERE {where_str}
+                RETURN d.id AS id, d.content AS content, d.metadata AS metadata
+                ORDER BY d.id
+                SKIP $skip
+                LIMIT $limit
+                """
+            if rest.startswith("vec:"):
+                where_str = rest.split(":", 1)[1]
+            else:
+                # Legacy key (``get_all_tenant_points:<where>``): keep the
+                # embedding projection for backward compatibility.
+                where_str = rest
             return f"""
             MATCH (c:Collection)<-[:BELONGS_TO]-(d:Document)
             WHERE {where_str}
             RETURN d.id AS id, d.content AS content, d.metadata AS metadata, d.{emb} AS embedding
+            ORDER BY d.id
+            SKIP $skip
+            LIMIT $limit
+            """
+
+        if key.startswith("get_all_tenant_sources:"):
+            where_str = key.split(":", 1)[1]
+            return f"""
+            MATCH (c:Collection)<-[:BELONGS_TO]-(d:Document)
+            WHERE {where_str}
+            RETURN d.id AS id,
+                   apoc.convert.fromJsonMap(d.metadata).source AS source,
+                   apoc.convert.fromJsonMap(d.metadata).chat_id AS chat_id
             ORDER BY d.id
             SKIP $skip
             LIMIT $limit

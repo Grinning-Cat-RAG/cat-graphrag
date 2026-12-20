@@ -28,6 +28,7 @@ What is verified:
 """
 
 import asyncio
+import json
 import os
 import re
 import sys
@@ -298,6 +299,7 @@ class _FakeGraph:
         self.docs = {}                # doc_id -> {tenant_id, content, collection, embedding_v1, ...}
         self.indexes = set()          # vector index names that exist
         self.collections = set()      # (tenant_id, collection_name)
+        self.fail_apoc = False        # raise on the APOC source-listing query
 
 
 def _doc_rows(extra=None):
@@ -424,8 +426,17 @@ class _FakeSession:
                 self.graph.similar_to.add((tenant, params["point_id"], sim["id"]))
             return _FakeResult([])
 
+        if "apoc.convert.fromJsonMap" in q:  # get_all_tenant_sources
+            if self.graph.fail_apoc:
+                raise RuntimeError("apoc unavailable")
+            return _FakeResult(self._page(self._source_rows(tenant), params))
+
         if "SKIP $skip" in q:  # get_all_tenant_points
-            return _FakeResult(self._read_rows(tenant))
+            rows = self._read_rows(tenant)
+            if "AS embedding" not in q:
+                # novec projection: the embedding column is absent
+                rows = [{k: v for k, v in r.items() if k != "embedding"} for r in rows]
+            return _FakeResult(self._page(rows, params))
 
         if "WHERE d.id IN $ids" in q:  # retrieve_tenant_points
             return _FakeResult(self._read_rows(tenant))
@@ -456,9 +467,41 @@ class _FakeSession:
             rows.append({
                 "id": doc["id"],
                 "content": doc["content"],
-                "metadata": "{}",
+                "metadata": doc.get("metadata", "{}"),
                 "embedding": emb,
                 "score": 0.9,
+            })
+        return rows
+
+    def _page(self, rows, params):
+        """Apply the query's SKIP/LIMIT to the fake rows."""
+        skip = int(params.get("skip") or 0)
+        limit = params.get("limit")
+        if limit is None:
+            return rows[skip:]
+        return rows[skip:skip + int(limit)]
+
+    def _source_rows(self, tenant):
+        """Rows of the lightweight APOC source-listing query."""
+        tenant_docs = [d for d in self.graph.docs.values() if d["tenant_id"] == tenant]
+        if not tenant_docs:
+            return [
+                {"id": "doc1", "source": "alpha.pdf", "chat_id": None},
+                {"id": "doc2", "source": "beta.pdf", "chat_id": "chat1"},
+            ]
+        rows = []
+        for doc in tenant_docs:
+            raw = doc.get("metadata", "{}")
+            try:
+                meta = json.loads(raw) if isinstance(raw, str) else raw
+            except (TypeError, ValueError):
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            rows.append({
+                "id": doc["id"],
+                "source": meta.get("source"),
+                "chat_id": meta.get("chat_id"),
             })
         return rows
 
@@ -737,6 +780,148 @@ def test_initialize_bootstraps_versioned_index_and_backfills():
     assert graph.epochs["agent_test"] == "v1"
 
 
+def test_build_query_get_all_tenant_points_novec_omits_embedding():
+    graph = _FakeGraph()
+    handler = _make_handler(graph)
+    where = "d.tenant_id = $tenant_id AND c.name = $collection_name"
+
+    novec = handler._build_query(f"get_all_tenant_points:novec:{where}", "v1")
+    assert "embedding_v1" not in novec, "novec query must omit the embedding projection"
+    assert "AS embedding" not in novec, "novec query must not alias an embedding column"
+    assert "d.id AS id" in novec and "d.content AS content" in novec
+    assert "d.metadata AS metadata" in novec
+    assert "SKIP $skip" in novec and "LIMIT $limit" in novec
+
+    vec = handler._build_query(f"get_all_tenant_points:vec:{where}", "v1")
+    assert "d.embedding_v1 AS embedding" in vec, "vec query must include the embedding"
+
+    legacy = handler._build_query(f"get_all_tenant_points:{where}", "v1")
+    assert "d.embedding_v1 AS embedding" in legacy, (
+        "legacy key must keep including the embedding for backward compatibility"
+    )
+
+
+def test_build_query_get_all_tenant_sources_uses_apoc_projection():
+    graph = _FakeGraph()
+    handler = _make_handler(graph)
+    where = "d.tenant_id = $tenant_id AND c.name = $collection_name"
+
+    q = handler._build_query(f"get_all_tenant_sources:{where}", "v1")
+    assert "apoc.convert.fromJsonMap(d.metadata).source AS source" in q
+    assert "apoc.convert.fromJsonMap(d.metadata).chat_id AS chat_id" in q
+    assert "embedding" not in q, "source listing must not project embeddings"
+    assert "ORDER BY d.id" in q and "SKIP $skip" in q and "LIMIT $limit" in q
+
+
+def test_get_all_tenant_points_without_vectors_returns_none_and_no_embedding_column():
+    graph = _FakeGraph()
+    graph.epochs["agent_test"] = "v1"
+    graph.docs["doc1"] = {
+        "id": "doc1",
+        "tenant_id": "agent_test",
+        "content": "alpha",
+        "collection": "declarative",
+        "metadata": json.dumps({"source": "a.pdf"}),
+        "embedding_v1": [0.1, 0.2],
+    }
+    handler = _make_handler(graph)
+
+    points, next_offset = asyncio.run(
+        handler.get_all_tenant_points("declarative", with_vectors=False)
+    )
+    assert next_offset is None
+    assert [p.id for p in points] == ["doc1"]
+    assert all(p.vector is None for p in points), "with_vectors=False must yield no vector"
+    novec_queries = [q for q, _ in graph.queries if "SKIP $skip" in q]
+    assert novec_queries, "the paged query must have run"
+    assert all("embedding_v1" not in q for q in novec_queries), (
+        "with_vectors=False must not request the embedding column"
+    )
+
+    graph.queries.clear()
+    points, _ = asyncio.run(
+        handler.get_all_tenant_points("declarative", with_vectors=True)
+    )
+    assert points[0].vector == [0.1, 0.2], "with_vectors=True must return the vector"
+    vec_queries = [q for q, _ in graph.queries if "SKIP $skip" in q]
+    assert any("d.embedding_v1 AS embedding" in q for q in vec_queries)
+
+
+def test_get_all_tenant_sources_returns_pairs_and_pages():
+    graph = _FakeGraph()
+    graph.epochs["agent_test"] = "v1"
+    graph.docs["doc1"] = {
+        "id": "doc1",
+        "tenant_id": "agent_test",
+        "content": "alpha",
+        "collection": "declarative",
+        "metadata": json.dumps({"source": "a.pdf"}),
+    }
+    graph.docs["doc2"] = {
+        "id": "doc2",
+        "tenant_id": "agent_test",
+        "content": "beta",
+        "collection": "declarative",
+        "metadata": json.dumps({"source": "b.pdf", "chat_id": "chat1"}),
+    }
+    handler = _make_handler(graph)
+
+    pairs, next_offset = asyncio.run(handler.get_all_tenant_sources("declarative"))
+    assert pairs == [("a.pdf", None), ("b.pdf", "chat1")], pairs
+    assert next_offset is None
+    assert any("apoc.convert.fromJsonMap" in q for q, _ in graph.queries), (
+        "the lightweight APOC query must be used"
+    )
+
+    page, next_offset = asyncio.run(
+        handler.get_all_tenant_sources("declarative", limit=1)
+    )
+    assert page == [("a.pdf", None)] and next_offset == "1", (page, next_offset)
+    page, next_offset = asyncio.run(
+        handler.get_all_tenant_sources("declarative", limit=1, offset="1")
+    )
+    assert page == [("b.pdf", "chat1")] and next_offset == "2", (page, next_offset)
+    page, next_offset = asyncio.run(
+        handler.get_all_tenant_sources("declarative", limit=1, offset="2")
+    )
+    assert page == [] and next_offset is None, (page, next_offset)
+
+
+def test_get_all_tenant_sources_falls_back_when_apoc_query_raises():
+    graph = _FakeGraph()
+    graph.epochs["agent_test"] = "v1"
+    graph.fail_apoc = True
+    graph.docs["doc1"] = {
+        "id": "doc1",
+        "tenant_id": "agent_test",
+        "content": "alpha",
+        "collection": "declarative",
+        "metadata": json.dumps({"source": "a.pdf"}),
+        "embedding_v1": [0.1, 0.2],
+    }
+    graph.docs["doc2"] = {
+        "id": "doc2",
+        "tenant_id": "agent_test",
+        "content": "beta",
+        "collection": "declarative",
+        "metadata": json.dumps({"source": "b.pdf", "chat_id": "chat1"}),
+        "embedding_v1": [0.3, 0.4],
+    }
+    handler = _make_handler(graph)
+
+    pairs, next_offset = asyncio.run(handler.get_all_tenant_sources("declarative"))
+    assert pairs == [("a.pdf", None), ("b.pdf", "chat1")], pairs
+    assert next_offset is None
+    fallback_queries = [
+        q for q, _ in graph.queries
+        if "SKIP $skip" in q and "apoc.convert.fromJsonMap" not in q
+    ]
+    assert fallback_queries, "the fallback must use get_all_tenant_points"
+    assert all("embedding_v1" not in q for q in fallback_queries), (
+        "the fallback must request points without vectors"
+    )
+
+
 def main():
     _install_stubs()
 
@@ -758,6 +943,11 @@ def main():
         test_recall_tenant_memory_from_embedding_retries_whole_orchestration,
         test_add_point_writes_versioned_embedding_and_reads_find_it,
         test_initialize_bootstraps_versioned_index_and_backfills,
+        test_build_query_get_all_tenant_points_novec_omits_embedding,
+        test_build_query_get_all_tenant_sources_uses_apoc_projection,
+        test_get_all_tenant_points_without_vectors_returns_none_and_no_embedding_column,
+        test_get_all_tenant_sources_returns_pairs_and_pages,
+        test_get_all_tenant_sources_falls_back_when_apoc_query_raises,
     ]
     for test in tests:
         test()

@@ -4440,8 +4440,13 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
 
         where_str = " AND ".join(where_clauses)
 
+        query_key = (
+            f"get_all_tenant_points:vec:{where_str}"
+            if with_vectors
+            else f"get_all_tenant_points:novec:{where_str}"
+        )
         records = await self._run_cached(
-            f"get_all_tenant_points:{where_str}",
+            query_key,
             self._generation,
             params,
         )
@@ -4456,11 +4461,82 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                     "page_content": r["content"],
                     "metadata": metadata_dict,
                 },
-                vector=r["embedding"] if with_vectors else None
+                vector=r.get("embedding") if with_vectors else None
             ))
 
         next_offset = str(skip + len(points)) if len(points) == query_limit else None
         return points, next_offset
+
+    @ensure_version
+    async def get_all_tenant_sources(
+        self,
+        collection_name: str,
+        limit: int | None = None,
+        offset: str | None = None,
+    ) -> Tuple[List[Tuple[str, str | None]], int | str | None]:
+        """Lightweight listing of the ``(source, chat_id)`` pairs of ``collection_name``.
+
+        Pages like ``get_all_tenant_points``: ``limit=None`` returns every pair
+        and no next offset; with a limit, one page from ``offset`` and the
+        offset of the next page (None at the end). Uses the APOC projection
+        query ``get_all_tenant_sources:<where>``; if that query fails (e.g.
+        APOC unavailable), falls back to ``get_all_tenant_points(...,
+        with_vectors=False)`` and parses the metadata client-side. Rows without
+        a ``source`` are omitted from the returned pairs but still counted for
+        paging.
+        """
+        if limit is None:
+            every: List[Tuple[str, str | None]] = []
+            next_offset: int | str | None = offset
+            while True:
+                page, next_offset = await self.get_all_tenant_sources(
+                    collection_name, _PAGE_SIZE, next_offset
+                )
+                every.extend(page)
+                if next_offset is None:
+                    return every, None
+
+        await self._ensure_connected()
+
+        skip = int(offset) if offset and offset.isdigit() else 0
+        where_str = " AND ".join(
+            ["d.tenant_id = $tenant_id", "c.name = $collection_name"]
+        )
+        params: Dict = {
+            "tenant_id": self.agent_id,
+            "collection_name": collection_name,
+            "skip": skip,
+            "limit": limit,
+        }
+
+        try:
+            records = await self._run_cached(
+                f"get_all_tenant_sources:{where_str}",
+                self._generation,
+                params,
+            )
+            pairs = [
+                (r["source"], r.get("chat_id"))
+                for r in records
+                if r.get("source")
+            ]
+            next_offset = str(skip + len(records)) if len(records) == limit else None
+            return pairs, next_offset
+        except Exception as e:  # noqa: BLE001 - fall back to the full point listing
+            log.warning(
+                f"[GraphRAG] Lightweight source listing failed ({type(e).__name__}); "
+                "falling back to get_all_tenant_points"
+            )
+            points, next_offset = await self.get_all_tenant_points(
+                collection_name, limit=limit, offset=offset, with_vectors=False
+            )
+            pairs = []
+            for point in points:
+                metadata = point.payload.get("metadata", {}) or {}
+                source = metadata.get("source")
+                if source:
+                    pairs.append((source, metadata.get("chat_id")))
+            return pairs, next_offset
 
     async def get_all_tenant_points_from_web(
         self, collection_name: str, limit: int | None = None, offset: str | None = None
