@@ -189,7 +189,11 @@ if __name__ == "__main__":
         async def noop():
             return None
 
+        async def no_system_embedder():
+            return None
+
         handler._ensure_connected = noop
+        handler._system_embedder = no_system_embedder
         session = DiagnosisSession(state)
         handler._get_session = lambda: session
         return handler, session
@@ -511,6 +515,67 @@ if __name__ == "__main__":
             converted = Finding(**finding)
             assert converted.code == finding["code"]
             assert converted.severity == finding["severity"]
+        assert session.write_queries == []
+
+    async def test_diagnose_source_points_uses_system_embedder_budget():
+        system_embedder = types.SimpleNamespace(
+            max_input_tokens=29491,
+            _estimate_tokens=lambda text: 10 if text.startswith("x") else 29492,
+        )
+        state = make_state(
+            collection_embedder_config=("fake", 4),
+            points=[
+                {
+                    "id": "d1", "content": "x" * 2000, "metadata": '{"source": "doc.txt"}',
+                    "embedding": [0.1, 0.2, 0.3, 0.4],
+                },
+            ],
+        )
+        handler, session = make_diagnosis_handler(state, embedder=None)
+
+        async def fake_system_embedder():
+            return system_embedder
+
+        handler._system_embedder = fake_system_embedder
+        findings = await handler.diagnose_source_points("declarative", "doc.txt", None)
+        assert "embedding.chunk_over_budget" not in {f["code"] for f in findings}
+        assert session.write_queries == []
+
+        state["points"] = [
+            {
+                "id": "d2", "content": "y" * 10, "metadata": '{"source": "doc.txt"}',
+                "embedding": [0.1, 0.2, 0.3, 0.4],
+            },
+        ]
+        findings = await handler.diagnose_source_points("declarative", "doc.txt", None)
+        by_code = {f["code"]: f for f in findings}
+        assert by_code["embedding.chunk_over_budget"]["expected"] == 29491
+        assert by_code["embedding.chunk_over_budget"]["count"] == 1
+        assert session.write_queries == []
+
+    async def test_diagnose_source_points_fallback_without_embedder():
+        state = make_state(
+            collection_embedder_config=("fake", 4),
+            points=[
+                {
+                    "id": "d1", "content": "x" * 2000, "metadata": '{"source": "doc.txt"}',
+                    "embedding": [0.1, 0.2, 0.3, 0.4],
+                },
+            ],
+        )
+        handler, session = make_diagnosis_handler(state, embedder=None)
+        previous = os.environ.get("CAT_INGESTION_SPLIT_OVERSIZED")
+        os.environ["CAT_INGESTION_SPLIT_OVERSIZED"] = "true"
+        try:
+            findings = await handler.diagnose_source_points("declarative", "doc.txt", None)
+        finally:
+            if previous is None:
+                os.environ.pop("CAT_INGESTION_SPLIT_OVERSIZED", None)
+            else:
+                os.environ["CAT_INGESTION_SPLIT_OVERSIZED"] = previous
+        by_code = {f["code"]: f for f in findings}
+        assert by_code["embedding.chunk_over_budget"]["expected"] == 512
+        assert by_code["embedding.chunk_over_budget"]["count"] == 1
         assert session.write_queries == []
 
     async def test_diagnose_source_points_missing_points():

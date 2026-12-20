@@ -5086,9 +5086,12 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 "expected": len(ids),
             })
 
+        embedder = self._embedder
+        if embedder is None:
+            embedder = await self._system_embedder()
         budget = (
-            getattr(self._embedder, "max_input_tokens", None)
-            if self._embedder is not None
+            getattr(embedder, "max_input_tokens", None)
+            if embedder is not None
             else None
         )
         if budget is None:
@@ -5102,8 +5105,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 budget = None
         if budget is not None:
             tokenizer = (
-                getattr(self._embedder, "_estimate_tokens", None)
-                if self._embedder is not None
+                getattr(embedder, "_estimate_tokens", None)
+                if embedder is not None
                 else None
             )
             if tokenizer is None:
