@@ -899,14 +899,65 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
 
         Runs AFTER the epoch flip so no worker is stranded on a deleted set.
         Every statement is tenant-filtered — other agents' graphs are never
-        touched.
+        touched. Vector indexes are GLOBAL in Neo4j (not tenant-scoped), so the
+        old generation's indexes are dropped ONLY when no other tenant still
+        uses that generation; otherwise they are kept.
         """
         names = self._versioned_names(gen)
         async with self._get_session() as session:
+            # A shared generation index must survive while any other tenant is
+            # still on that generation. Tenants without an Epoch default to v1,
+            # so for v1 also count tenants that still have documents.
+            others_result = await session.run(
+                cast(
+                    LiteralString,
+                    "MATCH (e:Epoch {generation: $gen}) "
+                    "WHERE e.tenant_id <> $tenant_id "
+                    "RETURN count(e) AS others",
+                ),
+                tenant_id=tenant_id,
+                gen=gen,
+            )
+            others_record = await others_result.single()
+            other_tenants = (
+                int(others_record["others"])
+                if others_record is not None and others_record["others"] is not None
+                else 0
+            )
+            if other_tenants == 0 and gen == "v1":
+                unversioned_result = await session.run(
+                    cast(
+                        LiteralString,
+                        """
+                        MATCH (d:Document)
+                        WHERE d.tenant_id IS NOT NULL
+                          AND d.tenant_id <> $tenant_id
+                          AND NOT EXISTS {
+                              MATCH (e:Epoch {tenant_id: d.tenant_id})
+                          }
+                        RETURN count(DISTINCT d.tenant_id) AS others
+                        """,
+                    ),
+                    tenant_id=tenant_id,
+                )
+                unversioned_record = await unversioned_result.single()
+                other_tenants = (
+                    int(unversioned_record["others"])
+                    if unversioned_record is not None and unversioned_record["others"] is not None
+                    else 0
+                )
             # Drop the old vector index (Neo4j vector indexes are immutable —
-            # the new generation carries its own index at the new dims).
-            await session.run(cast(LiteralString, f"DROP INDEX {names['index']} IF EXISTS"))
-            await session.run(cast(LiteralString, f"DROP INDEX {names['entity_index']} IF EXISTS"))
+            # the new generation carries its own index at the new dims) only if
+            # no other tenant still reads it. A kept index is harmless: it is
+            # shared by name and recreated/reused by generation.
+            if other_tenants == 0:
+                await session.run(cast(LiteralString, f"DROP INDEX {names['index']} IF EXISTS"))
+                await session.run(cast(LiteralString, f"DROP INDEX {names['entity_index']} IF EXISTS"))
+            else:
+                log.info(
+                    f"[GraphRAG] Keeping shared vector indexes for generation "
+                    f"{gen}: {other_tenants} other tenant(s) still use it"
+                )
             # Delete the old SIMILAR_TO edges (both endpoints tenant-filtered).
             await session.run(
                 cast(
@@ -1327,9 +1378,12 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 names = self._names
 
                 async with self._get_session() as session:
-                    # 1) Versioned index dimension check (the current
+                    # 1) Versioned index presence/dimension check (the current
                     #    generation's index is what read paths actually use).
                     index_dims = await self._get_index_dimensions(session, names["index"])
+                    entity_index_dims = await self._get_index_dimensions(
+                        session, names["entity_index"]
+                    )
                     # 2) Embedder metadata stored on the tenant's collections.
                     name_mismatch = False
                     for collection_name in self._collection_names:
@@ -1342,22 +1396,46 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                                 name_mismatch = True
                                 break
 
-                if index_dims is not None and index_dims != embedder.size:
+                doc_wrong_dims = index_dims is not None and index_dims != embedder.size
+                entity_wrong_dims = (
+                    entity_index_dims is not None
+                    and entity_index_dims != embedder.size
+                )
+                if (
+                    index_dims is None
+                    or doc_wrong_dims
+                    or entity_index_dims is None
+                    or entity_wrong_dims
+                ):
                     log.warning(
-                        f"[GraphRAG] Versioned index {names['index']} has "
-                        f"{index_dims} dims but embedder is {embedder.size}; "
-                        "dropping and recreating it (vectors already correct)."
+                        f"[GraphRAG] Versioned index alignment for {self.agent_id}: "
+                        f"document={index_dims or 'missing'} dims, "
+                        f"entity={entity_index_dims or 'missing'} dims, "
+                        f"embedder={embedder.size}; ensuring the indexes exist "
+                        "and match the embedder (vectors already correct)."
                     )
                     # LOCK SCOPE: only the Neo4j index rewrite is locked.
                     async with acquire_tenant_write_lock(
                         self, None, "_align_embedder_lazy"
                     ):
                         async with self._get_session() as session:
-                            await session.run(
-                                cast(LiteralString, f"DROP INDEX {names['index']} IF EXISTS")
-                            )
+                            if doc_wrong_dims:
+                                await session.run(
+                                    cast(LiteralString, f"DROP INDEX {names['index']} IF EXISTS")
+                                )
                             await self._ensure_vector_index_in_session(
                                 session, names["index"], names["embedding_prop"], embedder.size
+                            )
+                            if entity_wrong_dims:
+                                await session.run(
+                                    cast(LiteralString, f"DROP INDEX {names['entity_index']} IF EXISTS")
+                                )
+                            await self._ensure_vector_index_in_session(
+                                session,
+                                names["entity_index"],
+                                names["entity_embedding_prop"],
+                                embedder.size,
+                                node_label="Entity",
                             )
 
                 if name_mismatch:

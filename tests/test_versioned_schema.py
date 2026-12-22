@@ -298,6 +298,7 @@ class _FakeGraph:
         # Stateful additions for the write-path / bootstrap tests:
         self.docs = {}                # doc_id -> {tenant_id, content, collection, embedding_v1, ...}
         self.indexes = set()          # vector index names that exist
+        self.index_dims = {}          # vector index name -> dimensions
         self.collections = set()      # (tenant_id, collection_name)
         self.fail_apoc = False        # raise on the APOC source-listing query
 
@@ -366,7 +367,16 @@ class _FakeSession:
             return _FakeResult([])
 
         if "SHOW INDEXES" in q:  # dimension probe
-            return _FakeResult([])
+            return _FakeResult([
+                {
+                    "name": name,
+                    "type": "VECTOR",
+                    "options": {
+                        "indexConfig": {"vector.dimensions": dims}
+                    },
+                }
+                for name, dims in self.graph.index_dims.items()
+            ])
 
         if "RETURN c.embedder_name AS embedder_name" in q:  # collection embedder config
             return _FakeResult([])
@@ -377,6 +387,9 @@ class _FakeSession:
 
         if "CREATE VECTOR INDEX" in q:  # initialize + shadow-build index creation
             name = re.search(r"CREATE VECTOR INDEX (\S+) IF NOT EXISTS", q).group(1)
+            dims_match = re.search(r"`vector\.dimensions`:\s*(\d+)", q)
+            if dims_match:
+                self.graph.index_dims[name] = int(dims_match.group(1))
             self.graph.indexes.add(name)
             return _FakeResult([])
 
@@ -780,6 +793,30 @@ def test_initialize_bootstraps_versioned_index_and_backfills():
     assert graph.epochs["agent_test"] == "v1"
 
 
+def test_lazy_alignment_creates_missing_v1_index():
+    graph = _FakeGraph()
+    graph.epochs["agent_test"] = "v1"
+    handler = _make_handler(graph)
+    handler._embedder = types.SimpleNamespace(name="fake-embedder", size=4)
+    handler._collection_names = ["declarative"]
+
+    # Simulate the shared v1 index having been dropped by another tenant's GC.
+    assert "document_embeddings_v1" not in graph.indexes
+    assert "entity_embeddings_v1" not in graph.indexes
+
+    asyncio.run(handler._align_embedder_lazy())
+
+    assert "document_embeddings_v1" in graph.indexes, (
+        "lazy alignment must CREATE a missing document_embeddings_v1 index"
+    )
+    assert graph.index_dims.get("document_embeddings_v1") == 4, (
+        "the recreated index must have the embedder's dimensions"
+    )
+    assert "entity_embeddings_v1" in graph.indexes, (
+        "lazy alignment must CREATE a missing entity_embeddings_v1 index"
+    )
+
+
 def test_build_query_get_all_tenant_points_novec_omits_embedding():
     graph = _FakeGraph()
     handler = _make_handler(graph)
@@ -943,6 +980,7 @@ def main():
         test_recall_tenant_memory_from_embedding_retries_whole_orchestration,
         test_add_point_writes_versioned_embedding_and_reads_find_it,
         test_initialize_bootstraps_versioned_index_and_backfills,
+        test_lazy_alignment_creates_missing_v1_index,
         test_build_query_get_all_tenant_points_novec_omits_embedding,
         test_build_query_get_all_tenant_sources_uses_apoc_projection,
         test_get_all_tenant_points_without_vectors_returns_none_and_no_embedding_column,

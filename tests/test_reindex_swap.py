@@ -436,6 +436,24 @@ class _FakeSession:
                 self.graph.similar.add((tenant, rel, params["point_id"], sim["id"]))
             return _FakeResult([])
 
+        # ── GC: count other tenants still using the generation ─────────────
+        if "RETURN count(e) AS others" in q:
+            gen = params.get("gen")
+            others = sum(
+                1 for tid, other_gen in self.graph.epochs.items()
+                if tid != tenant and other_gen == gen
+            )
+            return _FakeResult([{"others": others}])
+
+        if "RETURN count(DISTINCT d.tenant_id) AS others" in q:
+            other_tids = {
+                doc["tenant_id"]
+                for doc in self.graph.docs.values()
+                if doc.get("tenant_id") and doc["tenant_id"] != tenant
+                and doc["tenant_id"] not in self.graph.epochs
+            }
+            return _FakeResult([{"others": len(other_tids)}])
+
         # ── GC: drop the old vector index ──────────────────────────────────
         if "DROP INDEX" in q:
             name = re.search(r"DROP INDEX (\S+) IF EXISTS", q).group(1)
@@ -669,10 +687,14 @@ def test_per_tenant_isolation():
     asyncio.run(handler.reembed_tenant("agent_test", _FakeEmbedder()))
 
     # (f) the other tenant's v1 set is untouched. The v1 vector index is a
-    # global Neo4j index (indexes are not tenant-scoped), so the swap's GC
-    # drops it unconditionally — but every tenant-scoped piece of data
-    # (epoch token, embedding_v1 properties, SIMILAR_TO_v1 edges) survives.
+    # global Neo4j index (indexes are not tenant-scoped), and the other tenant
+    # still uses v1, so the swap's GC MUST KEEP it; every tenant-scoped piece
+    # of data (epoch token, embedding_v1 properties, SIMILAR_TO_v1 edges) also
+    # survives.
     assert graph.epochs["agent_other"] == "v1", "other tenant's epoch must not flip"
+    assert "document_embeddings_v1" in graph.indexes, (
+        "shared v1 index must be kept while another tenant is still on v1"
+    )
     other_docs = [d for d in graph.docs.values() if d["tenant_id"] == "agent_other"]
     assert all("embedding_v1" in d for d in other_docs), (
         "other tenant's embedding_v1 must survive"
@@ -689,6 +711,34 @@ def test_per_tenant_isolation():
     # The swapped tenant's v2 set is present.
     assert graph.epochs["agent_test"] == "v2"
     assert "document_embeddings_v2" in graph.indexes
+
+
+def test_shared_v1_index_kept_when_other_tenant_still_v1():
+    graph = _FakeGraph()
+    graph.seed_tenant("agent_test", gen="v1", doc_ids=("doc1", "doc2"))
+    graph.seed_tenant("agent_other", gen="v1", doc_ids=("doc3", "doc4"))
+    graph.indexes.add("entity_embeddings_v1")
+    handler = _make_handler(graph)
+
+    asyncio.run(handler.reembed_tenant("agent_test", _FakeEmbedder()))
+
+    assert graph.epochs["agent_test"] == "v2", "swapping tenant moves to v2"
+    assert graph.epochs["agent_other"] == "v1", "other tenant stays on v1"
+    assert "document_embeddings_v1" in graph.indexes, (
+        "document_embeddings_v1 must stay while another tenant is on v1"
+    )
+    assert "entity_embeddings_v1" in graph.indexes, (
+        "entity_embeddings_v1 must stay while another tenant is on v1"
+    )
+    assert "document_embeddings_v2" in graph.indexes, "new v2 index is created"
+    swapped_docs = [d for d in graph.docs.values() if d["tenant_id"] == "agent_test"]
+    assert all("embedding_v1" not in d for d in swapped_docs), (
+        "the swapped tenant's own embedding_v1 is still GC'd"
+    )
+    other_docs = [d for d in graph.docs.values() if d["tenant_id"] == "agent_other"]
+    assert all("embedding_v1" in d for d in other_docs), (
+        "the other tenant's embedding_v1 survives"
+    )
 
 
 def test_no_documents_flips_and_gcs():
@@ -743,6 +793,7 @@ def main():
         test_old_v1_not_usable_after_gc,
         test_rerun_is_safe_v2_to_v3,
         test_per_tenant_isolation,
+        test_shared_v1_index_kept_when_other_tenant_still_v1,
         test_no_documents_flips_and_gcs,
         test_swap_uses_plain_session_run_no_execute_write,
         test_none_embedder_skips_swap,
