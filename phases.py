@@ -12,11 +12,15 @@ writes untagged nodes/edges (``concept_gen IS NULL``), the LLM phase tags everyt
 generation (``concept_gen IS NOT NULL``). Each phase purges only its own artifacts, so re-running the LLM phase
 keeps the spaCy graph (and vice versa); the LLM phase depends on the spaCy one and runs again when it runs.
 
-The tag of a phase (``settings``) holds only what no dedicated job owns: the spaCy models and the two toggles (the
-concept toggle is in the spaCy tag too: turning the concepts off must re-run the spaCy phase, and the LLM phase
-after it purges the concepts it wrote before). The technology patterns are refreshed on save
-(``refresh_technology_entities``), and the concept definitions and the prompt switch generation atomically (the
-concept recompute in ``main.py``): putting them in the tags would run the same work twice.
+The tag of the spaCy phase holds its models and the two extraction toggles (the concept toggle is in the spaCy tag
+too: turning the concepts off must re-run the spaCy phase, and the LLM phase after it purges the concepts it wrote
+before); technology patterns are refreshed on save (``refresh_technology_entities``), so they are not in its tag. The
+tag of the LLM phase holds the full canonical concept material (parsed concept and relation definitions, stripped
+prompt, agent LLM identity and the concept-relations toggle): every one of them changes the extracted concepts, so the
+tag and reuse key move with them too. The save hook still recomputes concepts atomically when definitions/prompt
+change. Migration impact: pre-existing phase tags, reuse keys and ``concept_gen`` tokens were computed without this
+material and are intentionally invalidated once; affected sources re-run the phase and concepts are recomputed under
+the new fingerprint.
 
 ``graphrag_handler`` is imported lazily (FX-9: the plugin loader reloads ``main.py`` before ``graphrag_handler.py``,
 so a module-level binding would compare against the PRE-reload class and every ``isinstance`` guard would fail).
@@ -186,18 +190,44 @@ class _GraphPhase(IngestionPhase):
                 return metadata["hash"]
         return None
 
+    async def _donor_handler(self, donor: ReuseDonor, source: IngestionSource, cat):
+        """The GraphRAG handler that can read the donor's tenant: the source's own or the donor agent's.
+
+        The reuse key already folds the phase settings and the upstream reuse keys, so an aligned donor's graph is
+        exactly the graph the source would extract. When the donor belongs to another agent, its graph is read
+        through that agent's tenant-scoped handler (the current agent's handler filters by its own ``tenant_id``).
+        """
+        if donor.agent_id == source.agent_id:
+            return graphrag_handler(cat)
+        lizard = getattr(cat, "lizard", None)
+        if lizard is None:
+            return None
+        try:
+            donor_cat = await lizard.get_cheshire_cat(donor.agent_id)
+        except Exception as e:  # noqa: BLE001 - a missing donor agent is a dedup miss, never a failure of the phase
+            log.warning(
+                f"Agent id: {source.agent_id}. Cannot load the graph donor agent {donor.agent_id} "
+                f"for {source.name}: {e}"
+            )
+            return None
+        if donor_cat is None:
+            return None
+        return graphrag_handler(donor_cat)
+
     async def copy(self, donor: ReuseDonor, source: IngestionSource, cat) -> PhaseResult | None:
         """Clone the donor source's graph artifacts for the source without running the extraction.
 
         The donor graph must match the source's stored chunks hash (``ReuseStale`` otherwise, before any write). The
         new source's Document nodes are created by the embedding phase copy; the clone maps the donor documents to
-        them and copies the phase's artifacts under the same tenant/collection.
+        them and copies the phase's artifacts under the same tenant/collection. A donor of another agent is read
+        through that agent's GraphRAG handler (read-only, outside its write lock) and written through the source's.
         """
         handler = graphrag_handler(cat)
         if handler is None:
             return None
-        if donor.agent_id != source.agent_id:
-            return None  # the graph of an agent is its own
+        donor_handler = await self._donor_handler(donor, source, cat)
+        if donor_handler is None:
+            return None
         if self.id == GRAPH_SPACY_PHASE:
             # the embedding copy started the extraction tasks of the new source: its graph is cloned, not extracted
             await handler._discard_source_tasks(source.name, source.chat_id)
@@ -214,6 +244,7 @@ class _GraphPhase(IngestionPhase):
                 source.chat_id,
                 self.id,
                 expected_hash,
+                donor_handler=donor_handler,
             )
         except ReuseStale:
             raise
@@ -472,7 +503,7 @@ class GraphConceptPhase(_GraphPhase):
 
     async def settings(self, cat) -> Any:
         handler = graphrag_handler(cat)
-        return None if handler is None else handler.concept_phase_settings()
+        return None if handler is None else await handler.concept_phase_settings()
 
     async def process(self, source: IngestionSource, cat) -> PhaseResult:
         handler = graphrag_handler(cat)

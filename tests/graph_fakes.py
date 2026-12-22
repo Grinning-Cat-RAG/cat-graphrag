@@ -368,38 +368,45 @@ class FakeGraphStore:
         async def clone_source_graph(
             donor_source, donor_collection, donor_chat_id,
             source, collection_name, chat_id, phase, expected_hash,
+            donor_handler=None, donor_generation=None, source_generation=None,
         ):
             from cat.rabbit_hole.phases import ReuseStale
 
-            donor_ids = store.scoped_doc_ids(donor_source, donor_collection, donor_chat_id)
+            donor_store = (
+                getattr(donor_handler, "_fake_store", store) if donor_handler is not None else store
+            )
+            donor_ids = donor_store.scoped_doc_ids(donor_source, donor_collection, donor_chat_id)
             new_ids = store.scoped_doc_ids(source, collection_name, chat_id)
             if not donor_ids:
                 raise ReuseStale(f"the graph donor {donor_source} has no documents")
             if expected_hash is None:
                 return None
-            donor_hashes = {store.docs[d]["metadata"].get("hash") for d in donor_ids}
+            donor_hashes = {donor_store.docs[d]["metadata"].get("hash") for d in donor_ids}
             if donor_hashes != {expected_hash}:
                 raise ReuseStale(f"the graph donor {donor_source} no longer holds these bytes")
             if not new_ids:
                 return None
 
-            def doc_key(doc_id):
-                doc = store.docs[doc_id]
+            def doc_key(doc_store, doc_id):
+                doc = doc_store.docs[doc_id]
                 meta = doc["metadata"]
                 return (doc["content"], meta.get("chunk_index"), meta.get("start_index"))
 
             new_by_key = {}
             new_by_content = {}
             for d in new_ids:
-                new_by_key.setdefault(doc_key(d), []).append(d)
+                new_by_key.setdefault(doc_key(store, d), []).append(d)
                 new_by_content.setdefault(store.docs[d]["content"], []).append(d)
             used = set()
             doc_map = {}
             for d in donor_ids:
-                key = doc_key(d)
+                key = doc_key(donor_store, d)
                 candidates = [i for i in new_by_key.get(key, []) if i not in used]
                 if not candidates:
-                    candidates = [i for i in new_by_content.get(store.docs[d]["content"], []) if i not in used]
+                    candidates = [
+                        i for i in new_by_content.get(donor_store.docs[d]["content"], [])
+                        if i not in used
+                    ]
                 if not candidates:
                     raise ReuseStale(f"the graph donor {donor_source} does not match the documents of {source}")
                 chosen = candidates[0]
@@ -418,20 +425,20 @@ class FakeGraphStore:
             new_related = {}
             new_similar = set(doc_map.values())
             if phase == "graph_spacy_extraction":
-                for d, e in store.mentions:
+                for d, e in donor_store.mentions:
                     if d in doc_map and not e.startswith("C:"):
                         new_mentions.add((doc_map[d], e))
-                for d, e in store.provenance:
+                for d, e in donor_store.provenance:
                     if d in doc_map and not e.startswith("C:"):
                         new_provenance.add((doc_map[d], e))
-                for (s, t, typ), keys in store.related.items():
+                for (s, t, typ), keys in donor_store.related.items():
                     if donor_key in keys and typ != "DESCRIBES":
                         new_related.setdefault((s, t, typ), set()).add(new_key)
             elif phase == "graph_llm_extraction":
-                for d, e in store.provenance:
+                for d, e in donor_store.provenance:
                     if d in doc_map and e.startswith("C:"):
                         new_provenance.add((doc_map[d], e))
-                for (s, t, typ), keys in store.related.items():
+                for (s, t, typ), keys in donor_store.related.items():
                     if donor_key in keys and typ == "DESCRIBES":
                         new_related.setdefault((s, t, typ), set()).add(new_key)
             else:

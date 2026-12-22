@@ -1962,25 +1962,72 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
     def _map_similar_edges(
         similar: List[Dict[str, Any]], doc_map: Dict[str, str]
     ) -> List[Dict[str, Any]]:
-        """Rewrite the donor Document ids of the SIMILAR_TO edges to the new source's ids (deduplicated)."""
+        """Rewrite the donor Document ids of the SIMILAR_TO edges to the new source's ids (deduplicated).
+
+        Only edges whose two endpoints map to the new source's documents are kept: an unmapped endpoint is a donor
+        document id (or a document outside this source) and must never be written into the source graph.
+        """
         mapped: List[Dict[str, Any]] = []
         seen: set = set()
         for edge in similar:
-            a = doc_map.get(edge["doc_id"], edge["doc_id"])
-            b = doc_map.get(edge["other_id"], edge["other_id"])
-            if a == b or (a, b) in seen:
+            a = doc_map.get(edge["doc_id"])
+            b = doc_map.get(edge["other_id"])
+            if a is None or b is None or a == b or (a, b) in seen:
                 continue
             seen.add((a, b))
             mapped.append({"doc_id": a, "other_id": b, "score": edge.get("score")})
         return mapped
 
+    @staticmethod
+    def _build_entity_map(
+        entities: List[Dict[str, Any]],
+        relations: List[Dict[str, Any]],
+        source_agent_id: str,
+    ) -> Dict[str, str]:
+        """Map donor entity ids to source-tenant ids by normalized name (type ignored).
+
+        The identity hash is ``get_entity_hash(name, type, source_agent_id)``: normalized name + tenant, type
+        ignored. Relation endpoints that are not in the entity list are mapped from the name/type read with the
+        relation; an endpoint without a name is left unmapped and its relation is dropped by the writer.
+        """
+        entity_map: Dict[str, str] = {}
+        for ent in entities:
+            name = ent.get("name")
+            if name:
+                entity_map[ent["id"]] = EntityExtractor.get_entity_hash(
+                    name, ent.get("type"), source_agent_id,
+                )
+        for rel in relations:
+            for id_key, name_key, type_key in (
+                ("source_id", "source_name", "source_type"),
+                ("target_id", "target_name", "target_type"),
+            ):
+                entity_id = rel.get(id_key)
+                if entity_id is None or entity_id in entity_map:
+                    continue
+                name = rel.get(name_key)
+                if name:
+                    entity_map[entity_id] = EntityExtractor.get_entity_hash(
+                        name, rel.get(type_key), source_agent_id,
+                    )
+        return entity_map
+
     async def _read_source_documents(
-        self, source: str, collection_name: str, chat_id: Optional[str]
+        self,
+        source: str,
+        collection_name: str,
+        chat_id: Optional[str],
+        handler: Optional["GraphRAGHandler"] = None,
     ) -> List[Dict[str, Any]]:
-        """Read-only: the Document nodes of one source in its collection/chat."""
-        await self._ensure_connected()
+        """Read-only: the Document nodes of one source in its collection/chat.
+
+        ``handler`` is the tenant handler to read through (defaults to ``self``): the donor handler for a
+        cross-agent clone, ``self`` for the source.
+        """
+        reader = handler or self
+        await reader._ensure_connected()
         params: Dict[str, Any] = {
-            "tenant_id": self.agent_id,
+            "tenant_id": reader.agent_id,
             "collection_name": collection_name,
             "source_frag": f'"source": {json.dumps(source)}',
         }
@@ -1995,7 +2042,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
               {chat_clause}
             RETURN d.id AS id, d.content AS content, d.metadata AS metadata
         """
-        async with self._get_session() as session:
+        async with reader._get_session() as session:
             result = await session.run(cast(LiteralString, query), **params)
             return [
                 {"id": record["id"], "content": record["content"], "metadata": record["metadata"]}
@@ -2006,12 +2053,20 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         self,
         doc_ids: List[str],
         donor_key: str,
-        entity_embedding_prop: str,
-        relation: str,
+        names: Dict[str, str],
+        handler: Optional["GraphRAGHandler"] = None,
     ) -> Dict[str, List[Dict[str, Any]]]:
-        """Read-only: the spaCy-phase artifacts of the donor documents (untagged entities/edges)."""
-        await self._ensure_connected()
-        async with self._get_session() as session:
+        """Read-only: the spaCy-phase artifacts of the donor documents (untagged entities/edges).
+
+        ``handler`` is the tenant handler to read through (defaults to ``self``) and ``names`` the donor's
+        full versioned schema names (``_versioned_names``: embedding property, index, relation, entity embedding
+        property and entity index); the queries use the entity embedding property and relation.
+        """
+        reader = handler or self
+        entity_embedding_prop = names["entity_embedding_prop"]
+        relation = names["relation"]
+        await reader._ensure_connected()
+        async with reader._get_session() as session:
             entities_result = await session.run(
                 cast(LiteralString, f"""
                     MATCH (d:Document {{tenant_id: $tenant_id}})-[:MENTIONS|PROVENANCE]->(e:Entity {{tenant_id: $tenant_id}})
@@ -2019,7 +2074,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                     RETURN DISTINCT e.id AS id, e.name AS name, e.type AS type, e.types AS types,
                            e.metadata AS metadata, e.{entity_embedding_prop} AS embedding
                 """),
-                tenant_id=self.agent_id,
+                tenant_id=reader.agent_id,
                 doc_ids=doc_ids,
             )
             entities = [
@@ -2039,7 +2094,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                     WHERE d.id IN $doc_ids AND e.concept_gen IS NULL
                     RETURN d.id AS doc_id, e.id AS entity_id, r.confidence AS confidence
                 """),
-                tenant_id=self.agent_id,
+                tenant_id=reader.agent_id,
                 doc_ids=doc_ids,
             )
             mentions = [
@@ -2056,7 +2111,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                     WHERE d.id IN $doc_ids AND e.concept_gen IS NULL
                     RETURN d.id AS doc_id, e.id AS entity_id
                 """),
-                tenant_id=self.agent_id,
+                tenant_id=reader.agent_id,
                 doc_ids=doc_ids,
             )
             provenance = [
@@ -2067,15 +2122,21 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 cast(LiteralString, """
                     MATCH (s:Entity {tenant_id: $tenant_id})-[r:RELATED_TO]->(t:Entity {tenant_id: $tenant_id})
                     WHERE r.concept_gen IS NULL AND $donor_key IN coalesce(r.source_files, [])
-                    RETURN s.id AS source_id, t.id AS target_id, r.type AS rel_type, r.weight AS weight
+                    RETURN s.id AS source_id, s.name AS source_name, s.type AS source_type,
+                           t.id AS target_id, t.name AS target_name, t.type AS target_type,
+                           r.type AS rel_type, r.weight AS weight
                 """),
-                tenant_id=self.agent_id,
+                tenant_id=reader.agent_id,
                 donor_key=donor_key,
             )
             relations = [
                 {
                     "source_id": record["source_id"],
+                    "source_name": record["source_name"],
+                    "source_type": record["source_type"],
                     "target_id": record["target_id"],
+                    "target_name": record["target_name"],
+                    "target_type": record["target_type"],
                     "rel_type": record["rel_type"],
                     "weight": record["weight"],
                 }
@@ -2087,7 +2148,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                     WHERE a.id IN $doc_ids OR b.id IN $doc_ids
                     RETURN a.id AS doc_id, b.id AS other_id, r.score AS score
                 """),
-                tenant_id=self.agent_id,
+                tenant_id=reader.agent_id,
                 doc_ids=doc_ids,
             )
             similar = [
@@ -2110,23 +2171,34 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         self,
         doc_ids: List[str],
         donor_key: str,
-        entity_embedding_prop: str,
-        relation: str,
+        names: Dict[str, str],
+        concept_gen: str,
+        handler: Optional["GraphRAGHandler"] = None,
     ) -> Dict[str, List[Dict[str, Any]]]:
-        """Read-only: the concept-phase artifacts of the donor documents (concept-tagged entities/edges)."""
-        await self._ensure_connected()
-        async with self._get_session() as session:
+        """Read-only: the concept-phase artifacts of the donor documents tagged with ``concept_gen``.
+
+        Only the donor's ACTIVE concept generation is read (the retrieval gate's predicate): concepts tagged with
+        another generation are stale and must never be copied. ``handler`` is the tenant handler to read through
+        (defaults to ``self``) and ``names`` the donor's full versioned schema names (``_versioned_names``:
+        embedding property, index, relation, entity embedding property and entity index); the queries use the
+        entity embedding property and relation.
+        """
+        reader = handler or self
+        entity_embedding_prop = names["entity_embedding_prop"]
+        relation = names["relation"]
+        await reader._ensure_connected()
+        async with reader._get_session() as session:
             entities_result = await session.run(
                 cast(LiteralString, f"""
                     MATCH (d:Document {{tenant_id: $tenant_id}})-[:PROVENANCE]->(e:Entity {{tenant_id: $tenant_id}})
-                    WHERE d.id IN $doc_ids AND e.concept_gen IS NOT NULL
+                    WHERE d.id IN $doc_ids AND e.concept_gen = $donor_gen
                     RETURN DISTINCT e.id AS id, e.name AS name, e.type AS type, e.types AS types,
-                           e.metadata AS metadata, e.concept_gen AS concept_gen,
-                           e.concept_gen_active AS concept_gen_active,
+                           e.metadata AS metadata,
                            e.{entity_embedding_prop} AS embedding
                 """),
-                tenant_id=self.agent_id,
+                tenant_id=reader.agent_id,
                 doc_ids=doc_ids,
+                donor_gen=concept_gen,
             )
             entities = [
                 {
@@ -2135,8 +2207,6 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                     "type": record["type"],
                     "types": record["types"],
                     "metadata": record["metadata"],
-                    "concept_gen": record["concept_gen"],
-                    "concept_gen_active": record["concept_gen_active"],
                     "embedding": record["embedding"],
                 }
                 async for record in entities_result
@@ -2144,11 +2214,12 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             provenance_result = await session.run(
                 cast(LiteralString, """
                     MATCH (d:Document {tenant_id: $tenant_id})-[r:PROVENANCE]->(e:Entity {tenant_id: $tenant_id})
-                    WHERE d.id IN $doc_ids AND e.concept_gen IS NOT NULL
+                    WHERE d.id IN $doc_ids AND e.concept_gen = $donor_gen
                     RETURN d.id AS doc_id, e.id AS entity_id
                 """),
-                tenant_id=self.agent_id,
+                tenant_id=reader.agent_id,
                 doc_ids=doc_ids,
+                donor_gen=concept_gen,
             )
             provenance = [
                 {"doc_id": record["doc_id"], "entity_id": record["entity_id"]}
@@ -2157,21 +2228,27 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             relations_result = await session.run(
                 cast(LiteralString, """
                     MATCH (s:Entity {tenant_id: $tenant_id})-[r:RELATED_TO]->(t:Entity {tenant_id: $tenant_id})
-                    WHERE r.concept_gen IS NOT NULL AND $donor_key IN coalesce(r.source_files, [])
-                    RETURN s.id AS source_id, t.id AS target_id, r.type AS rel_type, r.weight AS weight,
-                           r.text AS text, r.concept_gen AS concept_gen
+                    WHERE r.concept_gen = $donor_gen AND $donor_key IN coalesce(r.source_files, [])
+                    RETURN s.id AS source_id, s.name AS source_name, s.type AS source_type,
+                           t.id AS target_id, t.name AS target_name, t.type AS target_type,
+                           r.type AS rel_type, r.weight AS weight,
+                           r.text AS text
                 """),
-                tenant_id=self.agent_id,
+                tenant_id=reader.agent_id,
                 donor_key=donor_key,
+                donor_gen=concept_gen,
             )
             relations = [
                 {
                     "source_id": record["source_id"],
+                    "source_name": record["source_name"],
+                    "source_type": record["source_type"],
                     "target_id": record["target_id"],
+                    "target_name": record["target_name"],
+                    "target_type": record["target_type"],
                     "rel_type": record["rel_type"],
                     "weight": record["weight"],
                     "text": record["text"],
-                    "concept_gen": record["concept_gen"],
                 }
                 async for record in relations_result
             ]
@@ -2181,7 +2258,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                     WHERE a.id IN $doc_ids OR b.id IN $doc_ids
                     RETURN a.id AS doc_id, b.id AS other_id, r.score AS score
                 """),
-                tenant_id=self.agent_id,
+                tenant_id=reader.agent_id,
                 doc_ids=doc_ids,
             )
             similar = [
@@ -2200,63 +2277,118 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         }
 
     @staticmethod
-    def _merged_entity_metadata(raw: Any, new_doc_ids: List[str]) -> str:
-        """The donor entity metadata with the new source's document ids added to ``source_documents``."""
+    def _mapped_entity_metadata(raw: Any, doc_map: Dict[str, str]) -> str:
+        """The donor entity metadata with ``source_documents`` mapped to the new source's document ids.
+
+        Donor document ids not in ``doc_map`` are dropped: they belong to another donor source and must not leak
+        into the source graph.
+        """
         meta = _stored_metadata(raw)
-        docs = list(meta.get("source_documents") or [])
-        for doc_id in new_doc_ids:
-            if doc_id not in docs:
-                docs.append(doc_id)
+        donor_docs = meta.get("source_documents") or []
+        if not donor_docs and meta.get("source_document"):
+            donor_docs = [meta["source_document"]]
+        docs: List[str] = []
+        for doc_id in donor_docs:
+            mapped = doc_map.get(doc_id)
+            if mapped is not None and mapped not in docs:
+                docs.append(mapped)
         return json.dumps({"source_documents": docs, "confidence": meta.get("confidence")})
+
+    async def _merge_existing_entity_metadata(self, tx, entities: List[Dict[str, Any]]) -> None:
+        """Merge each cloned entity's metadata with the existing source entity metadata (union source_documents)."""
+        if not entities:
+            return
+        result = await tx.run(
+            cast(LiteralString, """
+                UNWIND $ids AS id
+                MATCH (e:Entity {id: id, tenant_id: $tenant_id})
+                RETURN id AS id, e.metadata AS metadata
+            """),
+            ids=[ent["id"] for ent in entities],
+            tenant_id=self.agent_id,
+        )
+        existing = {record["id"]: record["metadata"] async for record in result}
+        for ent in entities:
+            ent["metadata"] = json.dumps(
+                _merge_entity_metadata(existing.get(ent["id"]), json.loads(ent["metadata"]))
+            )
 
     async def _write_spacy_clone(
         self,
         artifacts: Dict[str, List[Dict[str, Any]]],
         doc_map: Dict[str, str],
-        new_doc_ids: List[str],
         new_key: str,
-        entity_embedding_prop: str,
-        relation: str,
+        names: Dict[str, str],
+        entity_map: Dict[str, str],
     ) -> Dict[str, int]:
-        """Write the cloned spaCy artifacts for the new source in ONE transaction."""
-        entities = [
-            {
-                "id": ent["id"],
+        """Write the cloned spaCy artifacts for the new source in ONE transaction.
+
+        Writes through the source handler (``self``) using the source generation's versioned names. Every
+        agent-dependent identifier is remapped to the source tenant: entity ids via ``entity_map``, document ids
+        via ``doc_map``, ``source_documents`` via ``doc_map`` and ``source_files`` to ``new_key``. Matched entities
+        have any LLM-owned ``concept_gen``/``concept_gen_active`` markers removed, matching the spaCy batch write
+        contract, so a spaCy clone never resurrects a stale concept generation.
+        """
+        entity_embedding_prop = names["entity_embedding_prop"]
+        relation = names["relation"]
+        entities_by_id: Dict[str, Dict[str, Any]] = {}
+        for ent in artifacts["entities"]:
+            mapped_id = entity_map.get(ent["id"])
+            if mapped_id is None:
+                continue
+            mapped_meta = self._mapped_entity_metadata(ent.get("metadata"), doc_map)
+            current = entities_by_id.get(mapped_id)
+            if current is not None:
+                current["metadata"] = json.dumps(
+                    _merge_entity_metadata(current["metadata"], json.loads(mapped_meta))
+                )
+                if current.get("embedding") is None and ent.get("embedding") is not None:
+                    current["embedding"] = ent.get("embedding")
+                continue
+            entities_by_id[mapped_id] = {
+                "id": mapped_id,
                 "name": ent.get("name"),
                 "type": ent.get("type"),
                 "types": ent.get("types"),
-                "metadata": self._merged_entity_metadata(ent.get("metadata"), new_doc_ids),
+                "metadata": mapped_meta,
                 "embedding": ent.get("embedding"),
             }
-            for ent in artifacts["entities"]
-        ]
-        mentions = [
-            {
-                "doc_id": doc_map[m["doc_id"]],
-                "entity_id": m["entity_id"],
+        entities = list(entities_by_id.values())
+        mentions = []
+        for m in artifacts["mentions"]:
+            doc_id = doc_map.get(m["doc_id"])
+            entity_id = entity_map.get(m["entity_id"])
+            if doc_id is None or entity_id is None:
+                continue
+            mentions.append({
+                "doc_id": doc_id,
+                "entity_id": entity_id,
                 "confidence": m.get("confidence"),
-            }
-            for m in artifacts["mentions"]
-            if m["doc_id"] in doc_map
-        ]
-        provenance = [
-            {"doc_id": doc_map[p["doc_id"]], "entity_id": p["entity_id"]}
-            for p in artifacts["provenance"]
-            if p["doc_id"] in doc_map
-        ]
-        relations = [
-            {
-                "source_id": r["source_id"],
-                "target_id": r["target_id"],
+            })
+        provenance = []
+        for p in artifacts["provenance"]:
+            doc_id = doc_map.get(p["doc_id"])
+            entity_id = entity_map.get(p["entity_id"])
+            if doc_id is None or entity_id is None:
+                continue
+            provenance.append({"doc_id": doc_id, "entity_id": entity_id})
+        relations = []
+        for r in artifacts["relations"]:
+            source_id = entity_map.get(r["source_id"])
+            target_id = entity_map.get(r["target_id"])
+            if source_id is None or target_id is None or source_id == target_id:
+                continue
+            relations.append({
+                "source_id": source_id,
+                "target_id": target_id,
                 "rel_type": r["rel_type"],
                 "weight": r.get("weight"),
                 "source_files": [new_key],
-            }
-            for r in artifacts["relations"]
-        ]
+            })
         similar = self._map_similar_edges(artifacts["similar"], doc_map)
 
         async def _write(tx) -> None:
+            await self._merge_existing_entity_metadata(tx, entities)
             if entities:
                 await tx.run(
                     cast(LiteralString, f"""
@@ -2271,6 +2403,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                         ON MATCH SET
                             e.metadata = ent.metadata,
                             e.{entity_embedding_prop} = coalesce(e.{entity_embedding_prop}, ent.embedding)
+                        REMOVE e.concept_gen, e.concept_gen_active
                     """),
                     entities=entities,
                     tenant_id=self.agent_id,
@@ -2341,45 +2474,74 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         self,
         artifacts: Dict[str, List[Dict[str, Any]]],
         doc_map: Dict[str, str],
-        new_doc_ids: List[str],
         new_key: str,
-        entity_embedding_prop: str,
-        relation: str,
+        names: Dict[str, str],
+        entity_map: Dict[str, str],
+        concept_gen: str,
     ) -> Dict[str, int]:
-        """Write the cloned concept artifacts for the new source in ONE transaction."""
-        entities = [
-            {
-                "id": ent["id"],
+        """Write the cloned concept artifacts for the new source in ONE transaction.
+
+        Writes through the source handler (``self``) using the source generation's versioned names. Every
+        agent-dependent identifier is remapped to the source tenant: entity ids via ``entity_map``, document ids
+        via ``doc_map``, ``source_documents`` via ``doc_map`` and ``source_files`` to ``new_key``. Every concept
+        node/edge is tagged with the SOURCE's ``concept_gen`` (never the donor's) and entity
+        ``concept_gen_active`` is cleared to null, matching ``_store_concept_relations``. On match, only nodes that
+        already carry a ``concept_gen`` are retagged: a pre-existing NER-owned entity (``concept_gen IS NULL``)
+        stays untagged, following the same ownership rule as ``_store_concept_relations``.
+        """
+        entity_embedding_prop = names["entity_embedding_prop"]
+        relation = names["relation"]
+        entities_by_id: Dict[str, Dict[str, Any]] = {}
+        for ent in artifacts["entities"]:
+            mapped_id = entity_map.get(ent["id"])
+            if mapped_id is None:
+                continue
+            mapped_meta = self._mapped_entity_metadata(ent.get("metadata"), doc_map)
+            current = entities_by_id.get(mapped_id)
+            if current is not None:
+                current["metadata"] = json.dumps(
+                    _merge_entity_metadata(current["metadata"], json.loads(mapped_meta))
+                )
+                if current.get("embedding") is None and ent.get("embedding") is not None:
+                    current["embedding"] = ent.get("embedding")
+                continue
+            entities_by_id[mapped_id] = {
+                "id": mapped_id,
                 "name": ent.get("name"),
                 "type": ent.get("type"),
                 "types": ent.get("types"),
-                "metadata": self._merged_entity_metadata(ent.get("metadata"), new_doc_ids),
-                "concept_gen": ent.get("concept_gen"),
-                "concept_gen_active": ent.get("concept_gen_active"),
+                "metadata": mapped_meta,
+                "concept_gen": concept_gen,
+                "concept_gen_active": None,
                 "embedding": ent.get("embedding"),
             }
-            for ent in artifacts["entities"]
-        ]
-        provenance = [
-            {"doc_id": doc_map[p["doc_id"]], "entity_id": p["entity_id"]}
-            for p in artifacts["provenance"]
-            if p["doc_id"] in doc_map
-        ]
-        relations = [
-            {
-                "source_id": r["source_id"],
-                "target_id": r["target_id"],
+        entities = list(entities_by_id.values())
+        provenance = []
+        for p in artifacts["provenance"]:
+            doc_id = doc_map.get(p["doc_id"])
+            entity_id = entity_map.get(p["entity_id"])
+            if doc_id is None or entity_id is None:
+                continue
+            provenance.append({"doc_id": doc_id, "entity_id": entity_id})
+        relations = []
+        for r in artifacts["relations"]:
+            source_id = entity_map.get(r["source_id"])
+            target_id = entity_map.get(r["target_id"])
+            if source_id is None or target_id is None or source_id == target_id:
+                continue
+            relations.append({
+                "source_id": source_id,
+                "target_id": target_id,
                 "rel_type": r["rel_type"],
                 "weight": r.get("weight"),
                 "text": r.get("text"),
-                "concept_gen": r.get("concept_gen"),
+                "concept_gen": concept_gen,
                 "source_files": [new_key],
-            }
-            for r in artifacts["relations"]
-        ]
+            })
         similar = self._map_similar_edges(artifacts["similar"], doc_map)
 
         async def _write(tx) -> None:
+            await self._merge_existing_entity_metadata(tx, entities)
             if entities:
                 await tx.run(
                     cast(LiteralString, f"""
@@ -2395,8 +2557,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                             e.{entity_embedding_prop} = ent.embedding
                         ON MATCH SET
                             e.metadata = ent.metadata,
-                            e.concept_gen = ent.concept_gen,
-                            e.concept_gen_active = ent.concept_gen_active,
+                            e.concept_gen = CASE WHEN e.concept_gen IS NOT NULL THEN ent.concept_gen ELSE e.concept_gen END,
+                            e.concept_gen_active = CASE WHEN e.concept_gen IS NOT NULL THEN ent.concept_gen_active ELSE e.concept_gen_active END,
                             e.{entity_embedding_prop} = coalesce(e.{entity_embedding_prop}, ent.embedding)
                     """),
                     entities=entities,
@@ -2450,6 +2612,43 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             await session.execute_write(_write)
         return {"processed": len(relations)}
 
+    async def _donor_concept_generation(
+        self,
+        donor: "GraphRAGHandler",
+        doc_ids: List[str],
+        donor_key: str,
+    ) -> str:
+        """Validate and return the donor's active concept generation.
+
+        The retrieval gate treats the persisted Collection marker as active when present, else the current
+        fingerprint. A marker that differs from the fingerprint, or visible concepts tagged with another generation,
+        means the donor's concepts are stale: raise ``ReuseStale`` so the source falls back to processing instead of
+        copying them.
+        """
+        from cat.rabbit_hole.phases import ReuseStale
+
+        donor_fp = await donor._concept_fingerprint()
+        donor_active_gen = await donor._active_concept_gen(donor_fp)
+        if donor_active_gen != donor_fp:
+            raise ReuseStale(
+                f"the graph donor {donor.agent_id} has stale concept generation "
+                f"{donor_active_gen!r} (current fingerprint {donor_fp!r})"
+            )
+        await donor._ensure_connected()
+        async with donor._get_session() as session:
+            result = await session.run(
+                cast(LiteralString, STALE_DONOR_CONCEPTS_QUERY),
+                tenant_id=donor.agent_id,
+                doc_ids=doc_ids,
+                donor_key=donor_key,
+                donor_gen=donor_fp,
+            )
+            if await result.single() is not None:
+                raise ReuseStale(
+                    f"the graph donor {donor.agent_id} has stale visible concept generation"
+                )
+        return donor_fp
+
     @tenant_write_locked("clone source graph")
     async def clone_source_graph(
         self,
@@ -2461,15 +2660,28 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         chat_id: Optional[str],
         phase: str,
         expected_hash: Optional[str],
+        donor_handler: Optional["GraphRAGHandler"] = None,
+        donor_generation: Optional[str] = None,
+        source_generation: Optional[str] = None,
     ) -> Optional[Dict[str, int]]:
-        """Clone the graph artifacts of ``donor_source`` for ``source`` (same tenant/collection), without extraction.
+        """Clone the graph artifacts of ``donor_source`` for ``source``, without extraction.
 
+        Reads the donor through ``donor_handler`` (defaults to ``self``, the same-agent case) and its generation's
+        versioned names; writes through ``self`` (the source handler) and the source generation's versioned names.
         Read-only donor queries first: the donor's Document metadata hash must equal ``expected_hash`` (the stored
         chunks hash of the source), otherwise ``ReuseStale`` is raised before any write. The new source's Document
         nodes are created by the embedding phase copy; this method maps the donor documents to them by content and
         chunk position and clones the phase's artifacts (spaCy: entities, MENTIONS/PROVENANCE/RELATED_TO/SIMILAR_TO;
         concept: concept entities, PROVENANCE/RELATED_TO/SIMILAR_TO), preserving the versioned embedding properties
-        and relation name of the stored generation. Returns counts, or None when cloning is not feasible.
+        and relation name of the stored generation. For the spaCy phase the donor's ``spacy_phase_settings`` must
+        equal the source's, otherwise ``ReuseStale`` is raised (a donor entry left by different spaCy settings is
+        stale). For the concept phase the donor's active concept generation is validated against its fingerprint,
+        must equal the source's current fingerprint (otherwise ``ReuseStale``), and only that generation is read;
+        the source's concepts are tagged with the source's own fingerprint (never the donor's) and the source marker
+        gate must accept it (absent or equal marker; a different marker returns None so the phase processes instead
+        of writing invisible concepts). Accepted limitation: technology entities copied from a donor follow the
+        donor's technology patterns; saving the source's patterns refreshes them through
+        ``refresh_technology_entities``. Returns counts, or None when cloning is not feasible.
         """
         from cat.rabbit_hole.phases import ReuseStale
         from .phases import GRAPH_LLM_PHASE, GRAPH_SPACY_PHASE
@@ -2477,12 +2689,25 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         if expected_hash is None:
             return None
         await self._ensure_connected()
-        stored_gen = await self._peek_generation()
-        names = self._versioned_names(stored_gen)
-        entity_embedding_prop = names["entity_embedding_prop"]
-        relation = names["relation"]
+        donor = donor_handler or self
+        if donor is self:
+            if source_generation is None:
+                source_generation = (
+                    donor_generation if donor_generation is not None else await self._peek_generation()
+                )
+            if donor_generation is None:
+                donor_generation = source_generation
+        else:
+            if donor_generation is None:
+                donor_generation = await donor._peek_generation()
+            if source_generation is None:
+                source_generation = await self._peek_generation()
+        donor_names = donor._versioned_names(donor_generation)
+        source_names = self._versioned_names(source_generation)
 
-        donor_docs = await self._read_source_documents(donor_source, donor_collection, donor_chat_id)
+        donor_docs = await self._read_source_documents(
+            donor_source, donor_collection, donor_chat_id, handler=donor,
+        )
         if not donor_docs:
             raise ReuseStale(f"the graph donor {donor_source} has no documents")
         donor_hashes = {_stored_metadata(doc.get("metadata")).get("hash") for doc in donor_docs}
@@ -2496,20 +2721,41 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             raise ReuseStale(f"the graph donor {donor_source} does not match the documents of {source}")
         donor_key = provenance_key(donor_source, donor_chat_id)
         new_key = provenance_key(source, chat_id)
-        new_doc_ids = list(doc_map.values())
         if phase == GRAPH_SPACY_PHASE:
+            if donor.spacy_phase_settings() != self.spacy_phase_settings():
+                raise ReuseStale(
+                    f"the graph donor {donor_source} has different spaCy phase settings"
+                )
             artifacts = await self._read_spacy_artifacts(
-                list(doc_map.keys()), donor_key, entity_embedding_prop, relation,
+                list(doc_map.keys()), donor_key, donor_names, handler=donor,
+            )
+            entity_map = self._build_entity_map(
+                artifacts["entities"], artifacts["relations"], self.agent_id,
             )
             return await self._write_spacy_clone(
-                artifacts, doc_map, new_doc_ids, new_key, entity_embedding_prop, relation,
+                artifacts, doc_map, new_key, source_names, entity_map,
             )
         if phase == GRAPH_LLM_PHASE:
+            source_gen = await self._concept_fingerprint()
+            if await self._active_concept_gen(source_gen) != source_gen:
+                return None
+            donor_gen = await self._donor_concept_generation(
+                donor, list(doc_map.keys()), donor_key,
+            )
+            if donor_gen != source_gen:
+                raise ReuseStale(
+                    f"the graph donor {donor_source} has concept generation {donor_gen!r} "
+                    f"different from the source's {source_gen!r}"
+                )
             artifacts = await self._read_concept_artifacts(
-                list(doc_map.keys()), donor_key, entity_embedding_prop, relation,
+                list(doc_map.keys()), donor_key, donor_names, donor_gen, handler=donor,
+            )
+            entity_map = self._build_entity_map(
+                artifacts["entities"], artifacts["relations"], self.agent_id,
             )
             return await self._write_concept_clone(
-                artifacts, doc_map, new_doc_ids, new_key, entity_embedding_prop, relation,
+                artifacts, doc_map, new_key, source_names, entity_map,
+                concept_gen=source_gen,
             )
         return None
 
@@ -2520,7 +2766,9 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         after it purges the concepts it wrote before (it is then ``skipped`` and writes nothing), otherwise the
         concepts extracted before would stay. The technology patterns are left out: saving
         them refreshes the technology entities of every document (``refresh_technology_entities``), so a re-run of
-        the phase would repeat that work, and the LLM phase after it.
+        the phase would repeat that work, and the LLM phase after it. Accepted limitation: technology entities
+        copied from a donor follow the donor's technology patterns; saving the source's patterns refreshes them
+        through ``refresh_technology_entities``.
         """
         return {
             "spacy_models": dict(sorted((self._spacy_models or {}).items())),
@@ -2528,14 +2776,23 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             "concept_relations": bool(self._enable_concept_relations),
         }
 
-    def concept_phase_settings(self) -> Dict[str, Any]:
-        """The material settings of the LLM phase (its tag): the concept-relations toggle.
+    async def concept_phase_settings(self) -> Dict[str, Any]:
+        """The material settings of the LLM phase: the canonical material ``_concept_fingerprint`` hashes.
 
-        The definitions and the prompt are left out: saving them recomputes the concepts of every source and switches
-        their generation atomically (``_concept_recompute_job`` in main.py); a re-run of the phase per source would
-        repeat that LLM work.
+        Holds the parsed concept/relation definitions, the whitespace-stripped prompt, the agent's LLM identity and
+        the concept-relations toggle: every one of them changes the extracted concepts, so the phase tag and reuse key
+        must move with them. Technology patterns and display-only toggles are not material here. Migration impact:
+        existing phase tags, reuse keys and ``concept_gen`` tokens were computed without this material and are
+        intentionally invalidated once; affected sources re-run the phase and concepts are recomputed under the new
+        fingerprint.
         """
-        return {"concept_relations": bool(self._enable_concept_relations)}
+        return {
+            "concept_definitions": dict(self._concept_definitions),
+            "relation_definitions": dict(self._relation_definitions),
+            "concept_relations_prompt": (self._concept_relations_prompt or "").strip(),
+            "llm_identity": await self._resolve_agent_llm_identity(),
+            "concept_relations": bool(self._enable_concept_relations),
+        }
 
     async def _extract_document_graph(
         self,
@@ -4183,9 +4440,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         freshly-ingested content stays visible, and a config save hides the
         old generation as soon as the background recompute lands.
         """
-        active_gen = await self._read_concept_gen(self.agent_id)
-        if active_gen is None:
-            active_gen = await self._concept_fingerprint()
+        active_gen = await self._active_concept_gen()
         return await self._run_cached(
             f"recall_entity_related:{depth}",
             self._generation,
@@ -6216,12 +6471,12 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         ``_resolve_agent_llm`` read the same category). The identifier is
         ``<config class name>:<model>`` — never a client object and never
         credentials; a missing/default/dumb LLM collapses to a stable sentinel
-        so the fingerprint stays deterministic. Cached per handler instance.
-        """
-        cached = getattr(self, "_llm_identity", None)
-        if cached is not None:
-            return cached
+        so the fingerprint stays deterministic.
 
+        Not cached per handler instance: a change of the agent's LLM fires no
+        hook, and a long-lived handler (for example a websocket session) must
+        still observe the new setting on its next fingerprint/tag computation.
+        """
         identity = "none"
         agent_id = getattr(self, "agent_id", None)
         if agent_id:
@@ -6241,28 +6496,25 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             except Exception:  # noqa: BLE001
                 identity = "unknown"
 
-        self._llm_identity = identity
         return identity
 
     async def _concept_fingerprint(self) -> str:
         """Stable SHA-256 fingerprint of the effective concept-relations config.
 
-        Normalizes the PARSED definition dicts (``sort_keys=True``), the
-        whitespace-stripped prompt, the agent-level LLM identity and the
-        ``enable_concept_relations`` toggle, so cosmetic edits do NOT produce a
-        spurious generation change. The LLM identity is material because it
-        actually produces the concepts; the toggle is material because it
-        gates the whole extraction. The resulting token tags every concept
-        node/edge written by ``_store_concept_relations`` (the ``concept_gen``
-        property) and is what the save-trigger recompute (todo 12) flips to.
+        Hashes the same canonical material returned by ``concept_phase_settings``
+        (parsed definitions, whitespace-stripped prompt, agent-level LLM identity
+        and ``enable_concept_relations``) with sorted JSON keys, so cosmetic
+        edits do NOT produce a spurious generation change while every material
+        field does. The resulting token tags every concept node/edge written by
+        ``_store_concept_relations`` (the ``concept_gen`` property) and is what
+        the save-trigger recompute (todo 12) flips to. Migration impact: the
+        material set now includes definitions, prompt and LLM identity alongside
+        the toggle, so pre-existing ``concept_gen`` values no longer match and
+        concepts are recomputed once under the new fingerprint.
         """
-        payload = (
-            "CONCEPT:" + json.dumps(self._concept_definitions, sort_keys=True)
-            + "|REL:" + json.dumps(self._relation_definitions, sort_keys=True)
-            + "|PROMPT:" + (self._concept_relations_prompt or "").strip()
-            + "|LLM:" + await self._resolve_agent_llm_identity()
-            + "|CONCEPT_RELATIONS:"
-            + json.dumps(bool(self._enable_concept_relations))
+        material = await self.concept_phase_settings()
+        payload = json.dumps(
+            material, sort_keys=True, separators=(",", ":"), default=str, ensure_ascii=False,
         )
         return hashlib.sha256(payload.encode()).hexdigest()
 
@@ -6302,6 +6554,18 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             if record is not None and record["gen"] is not None:
                 return str(record["gen"])
             return None
+
+    async def _active_concept_gen(self, fingerprint: str | None = None) -> str:
+        """The concept generation the retrieval gate treats as active for this tenant.
+
+        The persisted Collection marker wins when present; without a marker (no flip has ever run) the current
+        config fingerprint is active, matching what ingestion tags with. ``fingerprint`` avoids recomputing it when
+        the caller already has it.
+        """
+        active_gen = await self._read_concept_gen(self.agent_id)
+        if active_gen is None:
+            active_gen = fingerprint if fingerprint is not None else await self._concept_fingerprint()
+        return active_gen
 
     @tenant_write_locked("_write_concept_gen")
     async def _write_concept_gen(self, tenant_id: str, gen: str) -> None:
@@ -7003,6 +7267,23 @@ CALL () {
   UNION
   MATCH (:Entity {tenant_id: $tenant_id})-[r:RELATED_TO]->(:Entity {tenant_id: $tenant_id})
   WHERE r.concept_gen IS NOT NULL AND r.concept_gen <> $gen AND coalesce(r.concept_gen_active, true)
+  RETURN 1 AS hit LIMIT 1
+}
+RETURN hit LIMIT 1
+"""
+# Visible concepts of a generation other than $donor_gen on the donor documents/source: the donor's concepts are
+# stale and must not be copied.
+STALE_DONOR_CONCEPTS_QUERY = """
+CALL () {
+  MATCH (d:Document {tenant_id: $tenant_id})-[:PROVENANCE]->(e:Entity {tenant_id: $tenant_id})
+  WHERE d.id IN $doc_ids AND e.concept_gen IS NOT NULL AND e.concept_gen <> $donor_gen
+    AND coalesce(e.concept_gen_active, true)
+  RETURN 1 AS hit LIMIT 1
+  UNION
+  MATCH (:Entity {tenant_id: $tenant_id})-[r:RELATED_TO]->(:Entity {tenant_id: $tenant_id})
+  WHERE r.concept_gen IS NOT NULL AND r.concept_gen <> $donor_gen
+    AND coalesce(r.concept_gen_active, true)
+    AND $donor_key IN coalesce(r.source_files, [])
   RETURN 1 AS hit LIMIT 1
 }
 RETURN hit LIMIT 1

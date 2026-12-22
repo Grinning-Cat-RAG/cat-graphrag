@@ -6,7 +6,8 @@ phase) through the ``rabbithole_ingestion_phases`` hook. These checks run the co
 orchestration and an in-memory graph at the Neo4j boundary (``graph_fakes.FakeGraphStore``):
 
 - registration only where the vector memory is GraphRAG, in dependency order;
-- tags move only with the settings that no dedicated job owns (spaCy models, the two toggles);
+- tags move with their material settings (spaCy models and toggles for spaCy; concept material and agent LLM identity
+  for the LLM phase), while the technology patterns do not;
 - a completed source holds the graph of its CURRENT content only (re-upload, settings change, restart);
 - points read and purge are scoped to the collection/chat of the source;
 - outcome mapping (done / error / skipped / not_ready) and the dependency of the LLM phase on the spaCy one;
@@ -95,19 +96,42 @@ if __name__ == "__main__":
             ordered = await engine.collect_phases(env.rh, env.cat)
             assert [p.id for p in ordered] == ["parsing_chunking", "embedding"], [p.id for p in ordered]
 
-    async def test_tags_move_only_with_unowned_settings():
+    async def test_tags_move_only_with_material_settings():
         async with Env(extra_technology_patterns=["Kafka"]) as env:
             ordered = await engine.collect_phases(env.rh, env.cat)
             base = await compute_tags(ordered, env.cat)
             h = env.handler
 
-            # owned by dedicated jobs: the technology refresh and the concept-generation flip
+            # technology patterns are refreshed by a dedicated job: never in a tag
             h._extra_technology_patterns = ["Kafka", "Flink"]
-            h._concept_definitions = {"NEW": "concept"}
-            h._relation_definitions = {"NEW": "relation"}
-            h._concept_relations_prompt = "another prompt"
-            h._llm_identity = "OtherLLM:model"
-            assert await compute_tags(ordered, env.cat) == base, "a setting owned by a dedicated job moved a tag"
+            assert await compute_tags(ordered, env.cat) == base, "technology patterns moved a tag"
+
+            # concept material belongs to the LLM phase tag (not to the spaCy one)
+            for field, value in (
+                ("_concept_definitions", {"NEW": "concept"}),
+                ("_relation_definitions", {"NEW": "relation"}),
+                ("_concept_relations_prompt", "another prompt"),
+            ):
+                previous = getattr(h, field)
+                setattr(h, field, value)
+                moved = await compute_tags(ordered, env.cat)
+                assert moved[LLM] != base[LLM], f"{field} must move the LLM tag"
+                assert moved[SPACY] == base[SPACY], f"{field} must not move the spaCy tag"
+                setattr(h, field, previous)
+
+            previous_identity = h._resolve_agent_llm_identity
+
+            async def other_identity():
+                return "OtherLLM:model"
+
+            h._resolve_agent_llm_identity = other_identity
+            try:
+                moved = await compute_tags(ordered, env.cat)
+                assert moved[LLM] != base[LLM] and moved[SPACY] == base[SPACY], (
+                    "the agent LLM identity must move the LLM tag"
+                )
+            finally:
+                h._resolve_agent_llm_identity = previous_identity
 
             models = h._spacy_models
             h._spacy_models = {"en": "en_core_web_lg"}

@@ -7,15 +7,20 @@ synthetic package) and pins:
   ``enable_entity_extraction`` and ``enable_concept_relations`` (the phase
   purges the concepts too); the technology patterns are refreshed by their
   own job on save, so they must NOT move it; model order must not move it;
-- ``concept_phase_settings`` (the tag of the LLM phase): only
-  ``enable_concept_relations`` (definitions and prompt belong to the
-  generation flip);
-- ``_concept_fingerprint`` (the concept generation): concept/relation
-  definitions + prompt + agent-level LLM identity + ``enable_concept_relations``.
+- ``concept_phase_settings`` (the tag of the LLM phase): parsed concept and
+  relation definitions, whitespace-stripped prompt, agent-level LLM identity
+  and ``enable_concept_relations``; this is the same canonical material
+  ``_concept_fingerprint`` hashes;
+- ``_concept_fingerprint`` (the concept generation): the canonical hash of the
+  material returned by ``concept_phase_settings``.
 
-The frontend-visualisation toggle (``enable_student_knowledge_graph``) and the
-display-only ``enable_knowledge_graph`` must NOT move the fingerprint. Cosmetic
-edits (key order, trailing whitespace) must not move it either.
+The frontend-visualisation toggle (``enable_student_knowledge_graph``), the
+display-only ``enable_knowledge_graph``, the technology patterns and the spaCy
+models must NOT move the concept settings or fingerprint. Cosmetic edits (key
+order, trailing whitespace) must not move them either. The agent LLM identity
+must not be masked by a stale per-handler cache. Migration note: including the
+definitions, prompt and LLM identity in the LLM phase tag intentionally
+invalidates pre-existing phase tags, reuse keys and ``concept_gen`` tokens.
 
 Standalone script (plugin rules): the host imports every ``.py`` under the
 plugin folder, so the ENTIRE body lives inside ``if __name__ == "__main__":``
@@ -23,7 +28,7 @@ and importing this file executes zero code. Run it as a plain script from the
 host checkout:
 
     cd ../grinning-cat-core
-    .venv/bin/python /path/to/cat-graphrag/tests/test_phase_fingerprint.py
+    .venv/bin/python /path/to/cat-graphrag/tests/test_phase_fingerprint.py [test_name_prefix ...]
 """
 
 
@@ -54,6 +59,10 @@ if __name__ == "__main__":
             sys.modules[PACKAGE] = package
         return importlib.import_module(PACKAGE + ".graphrag_handler")
 
+    def _load_phases_module():
+        _load_handler_module()
+        return importlib.import_module(PACKAGE + ".phases")
+
     def _handler(**overrides):
         handler_mod = _load_handler_module()
         kwargs = dict(
@@ -78,6 +87,15 @@ if __name__ == "__main__":
         handler._resolve_agent_llm_identity = _identity
         return handler
 
+    def _material_variants():
+        """One override dict per material concept-extraction field, all differing from the defaults."""
+        return {
+            "concept_definitions": {"concept_definitions": "ALPHA: first\nGAMMA: third"},
+            "relation_definitions": {"relation_definitions": "LINKS: connects\nCAUSES: causes"},
+            "concept_relations_prompt": {"concept_relations_prompt": "Extract the concepts differently."},
+            "concept_relations": {"enable_concept_relations": False},
+        }
+
     def test_spacy_phase_settings_sensitive_to_entity_extraction_toggle():
         on = _handler(enable_entity_extraction=True)
         off = _handler(enable_entity_extraction=False)
@@ -98,16 +116,48 @@ if __name__ == "__main__":
         # the spaCy phase purges the concepts too: turning them off must re-run it
         assert _handler(enable_concept_relations=False).spacy_phase_settings() != _handler().spacy_phase_settings()
 
-    def test_concept_phase_settings_hold_only_the_toggle():
-        a = _handler(concept_definitions="ALPHA: first", concept_relations_prompt="one")
-        b = _handler(concept_definitions="GAMMA: third", concept_relations_prompt="two")
-        assert a.concept_phase_settings() == b.concept_phase_settings()
-        assert _handler(enable_concept_relations=False).concept_phase_settings() != a.concept_phase_settings()
+    def test_concept_phase_settings_material_fields_change_settings_and_fingerprint():
+        async def _run():
+            base = _fixed_llm(_handler(), "LLM:model")
+            base_settings = await base.concept_phase_settings()
+            base_fp = await base._concept_fingerprint()
+            assert base_settings == {
+                "concept_definitions": {"ALPHA": "first", "BETA": "second"},
+                "relation_definitions": {"LINKS": "connects"},
+                "concept_relations_prompt": "Extract the concepts.",
+                "llm_identity": "LLM:model",
+                "concept_relations": True,
+            }
+            for field, overrides in _material_variants().items():
+                other = _fixed_llm(_handler(**overrides), "LLM:model")
+                settings = await other.concept_phase_settings()
+                assert settings != base_settings, field
+                assert settings[field] != base_settings[field], field
+                assert await other._concept_fingerprint() != base_fp, field
 
-    def test_concept_fingerprint_moves_with_llm_identity():
+            other_llm = _fixed_llm(_handler(), "OtherLLM:model")
+            assert await other_llm.concept_phase_settings() != base_settings
+            assert (await other_llm.concept_phase_settings())["llm_identity"] == "OtherLLM:model"
+            assert await other_llm._concept_fingerprint() != base_fp
+
+        asyncio.run(_run())
+
+    def test_concept_phase_settings_and_fingerprint_are_stable_for_same_values():
+        async def _run():
+            a = _fixed_llm(_handler(), "LLM:model")
+            b = _fixed_llm(_handler(), "LLM:model")
+            assert await a.concept_phase_settings() == await b.concept_phase_settings()
+            assert await a._concept_fingerprint() == await b._concept_fingerprint()
+            assert await a.concept_phase_settings() == await a.concept_phase_settings()
+            assert await a._concept_fingerprint() == await a._concept_fingerprint()
+
+        asyncio.run(_run())
+
+    def test_concept_phase_settings_and_fingerprint_move_with_llm_identity():
         async def _run():
             a = _fixed_llm(_handler(), "OpenRouterConfig:qwen/qwen3")
             b = _fixed_llm(_handler(), "OpenRouterConfig:llama/llama-3")
+            assert await a.concept_phase_settings() != await b.concept_phase_settings()
             assert await a._concept_fingerprint() != await b._concept_fingerprint()
 
         asyncio.run(_run())
@@ -136,20 +186,26 @@ if __name__ == "__main__":
         async def _run():
             on = _fixed_llm(_handler(enable_concept_relations=True), "LLM:model")
             off = _fixed_llm(_handler(enable_concept_relations=False), "LLM:model")
+            assert await on.concept_phase_settings() != await off.concept_phase_settings()
             assert await on._concept_fingerprint() != await off._concept_fingerprint()
 
         asyncio.run(_run())
 
-    def test_concept_fingerprint_ignores_display_only_toggles():
+    def test_concept_phase_settings_ignore_unrelated_fields():
         async def _run():
             base = _fixed_llm(_handler(), "LLM:model")
-            student = _fixed_llm(
-                _handler(enable_student_knowledge_graph=True), "LLM:model"
+            unrelated = _fixed_llm(
+                _handler(
+                    extra_technology_patterns=["Kafka"],
+                    enable_student_knowledge_graph=True,
+                    enable_knowledge_graph=True,
+                    spacy_models={"en": "en_core_web_lg"},
+                    enable_entity_extraction=False,
+                ),
+                "LLM:model",
             )
-            knowledge = _fixed_llm(_handler(enable_knowledge_graph=True), "LLM:model")
-            base_fp = await base._concept_fingerprint()
-            assert await student._concept_fingerprint() == base_fp
-            assert await knowledge._concept_fingerprint() == base_fp
+            assert await unrelated.concept_phase_settings() == await base.concept_phase_settings()
+            assert await unrelated._concept_fingerprint() == await base._concept_fingerprint()
 
         asyncio.run(_run())
 
@@ -171,7 +227,95 @@ if __name__ == "__main__":
                 ),
                 "LLM:model",
             )
+            assert await a.concept_phase_settings() == await b.concept_phase_settings()
             assert await a._concept_fingerprint() == await b._concept_fingerprint()
+
+        asyncio.run(_run())
+
+    def test_graph_concept_phase_tag_and_reuse_key_follow_material():
+        async def _run():
+            phases_mod = _load_phases_module()
+            upstream = {
+                "parsing_chunking": "parsing-key",
+                "embedding": "embedding-key",
+                "graph_spacy_extraction": "spacy-key",
+            }
+
+            def _cat(handler):
+                return types.SimpleNamespace(agent_key="agent_test", vector_memory_handler=handler)
+
+            base = _fixed_llm(_handler(), "LLM:model")
+            base_cat = _cat(base)
+            phase = phases_mod.GraphConceptPhase()
+            base_settings = await phase.settings(base_cat)
+            assert base_settings == await base.concept_phase_settings()
+            phase.upstream_reuse_keys = dict(upstream)
+            source = types.SimpleNamespace(agent_id="agent_test", chat_id=None, name="a.txt", type="file")
+            base_key = await phase.reuse_key(source, base_cat)
+            assert base_key is not None
+
+            variants = _material_variants()
+            for field, overrides in variants.items():
+                other = _fixed_llm(_handler(**overrides), "LLM:model")
+                other_cat = _cat(other)
+                assert await phase.settings(other_cat) != base_settings, field
+                assert await phase.reuse_key(source, other_cat) != base_key, field
+            other_llm = _fixed_llm(_handler(), "OtherLLM:model")
+            other_llm_cat = _cat(other_llm)
+            assert await phase.settings(other_llm_cat) != base_settings, "llm_identity"
+            assert await phase.reuse_key(source, other_llm_cat) != base_key, "llm_identity"
+
+            unrelated = _fixed_llm(_handler(extra_technology_patterns=["Kafka"]), "LLM:model")
+            unrelated_cat = _cat(unrelated)
+            assert await phase.settings(unrelated_cat) == base_settings
+            assert await phase.reuse_key(source, unrelated_cat) == base_key
+
+            assert await phase.settings(types.SimpleNamespace(vector_memory_handler=object())) is None
+
+        asyncio.run(_run())
+
+    def test_llm_identity_cache_does_not_mask_changed_setting():
+        handler_mod = _load_handler_module()
+        handler = handler_mod.GraphRAGHandler(
+            neo4j_uri="bolt://fake",
+            neo4j_user="u",
+            neo4j_password="p",
+            enable_concept_relations=True,
+            concept_definitions="ALPHA: first",
+            relation_definitions="LINKS: connects",
+            concept_relations_prompt="Extract the concepts.",
+        )
+        handler.agent_id = "agent_test"
+        llm_setting = {
+            "name": "OpenRouterConfig",
+            "value": {"model": "qwen/qwen3", "api_key": "SECRET-DO-NOT-LEAK"},
+        }
+
+        async def fake_settings(agent_key, category):
+            assert category == "llm"
+            return {
+                "name": llm_setting["name"],
+                "value": dict(llm_setting["value"]),
+            }
+
+        async def _run():
+            with patch("cat.db.cruds.settings.get_settings_by_category", fake_settings):
+                first_identity = await handler._resolve_agent_llm_identity()
+                first_settings = await handler.concept_phase_settings()
+                first_fp = await handler._concept_fingerprint()
+
+                llm_setting["value"]["model"] = "llama/llama-3"
+
+                second_identity = await handler._resolve_agent_llm_identity()
+                second_settings = await handler.concept_phase_settings()
+                second_fp = await handler._concept_fingerprint()
+
+            assert first_identity == "OpenRouterConfig:qwen/qwen3"
+            assert second_identity == "OpenRouterConfig:llama/llama-3"
+            assert first_settings["llm_identity"] == first_identity
+            assert second_settings["llm_identity"] == second_identity
+            assert first_settings != second_settings
+            assert first_fp != second_fp
 
         asyncio.run(_run())
 
@@ -199,10 +343,13 @@ if __name__ == "__main__":
         assert identity == "OpenRouterConfig:qwen/qwen3"
         assert "SECRET" not in identity
 
+    _requested = [arg for arg in sys.argv[1:] if arg != "--"]
     _tests = {
         name: fn
         for name, fn in list(globals().items())
-        if name.startswith("test_") and callable(fn)
+        if name.startswith("test_")
+        and callable(fn)
+        and (not _requested or any(name.startswith(prefix) for prefix in _requested))
     }
     _failed = 0
     for _name, _fn in _tests.items():
