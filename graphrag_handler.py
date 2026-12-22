@@ -7316,7 +7316,7 @@ class Neo4jGraphRAGConfig(VectorDatabaseSettings):
     )
     enable_entity_expansion: bool = Field(default=True, description="Enable entity expansion during retrieval")
     spacy_models: Dict[str, str] = Field(
-        default={"en": "en_core_web_lg"},
+        default={"en": "en_core_web_lg", "it": "it_core_news_lg"},
         description="spaCy model names for different languages (e.g. {'en': 'en_core_web_lg', 'de': 'de_core_news_lg'})",
     )
     extra_technology_patterns: List[str] | None = Field(
