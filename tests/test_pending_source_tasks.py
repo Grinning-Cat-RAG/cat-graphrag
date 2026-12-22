@@ -86,15 +86,15 @@ if __name__ == "__main__":
             enable_concept_relations=False,
         )
         handler.agent_id = "agent_pending"
-        handler._generation = 1
-        handler._names = {"embedding_prop": "embedding_1"}
+        handler._generation = "v1"
+        handler._names = handler._versioned_names("v1", "agent_pending")
         handler._get_session = lambda: _FakeSession()
 
         async def ensure_connected():
             return None
 
         async def read_generation():
-            return 1
+            return "v1"
 
         async def noop_similarity(document_id, vector, collection_name):
             return None
@@ -111,7 +111,7 @@ if __name__ == "__main__":
 
         handler._ensure_connected = ensure_connected
         handler._read_generation = read_generation
-        handler._rebuild_for_generation = lambda gen: None
+        handler._rebuild_for_generation = lambda gen, tenant_id=None: None
         handler._create_similarity_relationships = noop_similarity
         handler._extract_document_graph = extract
         handler._write_source_graph = write_source_graph

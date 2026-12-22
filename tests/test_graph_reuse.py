@@ -765,14 +765,17 @@ if __name__ == "__main__":
         assert source_session.write_queries, "the clone wrote nothing"
         donor_queries = [q for q, _ in donor_session.queries]
         source_queries = [q for q, _ in source_session.queries]
+        donor_names = donor_handler._versioned_names("v2", donor_handler.agent_id)
+        source_names = source_handler._versioned_names("v1", source_handler.agent_id)
+        assert donor_names["entity_embedding_prop"] != source_names["entity_embedding_prop"]
         assert any("RETURN e.generation AS gen" in q for q in donor_queries), donor_queries
         assert any("RETURN e.generation AS gen" in q for q in source_queries), source_queries
-        assert any("entity_embedding_v2" in q for q in donor_queries), donor_queries
-        assert any("SIMILAR_TO_v2" in q for q in donor_queries), donor_queries
-        assert not any("entity_embedding_v1" in q for q in donor_queries), donor_queries
-        assert any("entity_embedding_v1" in q for q in source_queries), source_queries
-        assert any("SIMILAR_TO_v1" in q for q in source_queries), source_queries
-        assert not any("entity_embedding_v2" in q for q in source_queries), source_queries
+        assert any(donor_names["entity_embedding_prop"] in q for q in donor_queries), donor_queries
+        assert any(donor_names["relation"] in q for q in donor_queries), donor_queries
+        assert not any(source_names["entity_embedding_prop"] in q for q in donor_queries), donor_queries
+        assert any(source_names["entity_embedding_prop"] in q for q in source_queries), source_queries
+        assert any(source_names["relation"] in q for q in source_queries), source_queries
+        assert not any(donor_names["entity_embedding_prop"] in q for q in source_queries), source_queries
         assert all(
             params.get("tenant_id") == "donor_tenant" for _, params in donor_session.queries
         ), donor_session.queries
@@ -813,10 +816,12 @@ if __name__ == "__main__":
         assert source_session.write_queries, "the concept clone wrote nothing"
         donor_queries = [q for q, _ in donor_session.queries]
         source_queries = [q for q, _ in source_session.queries]
-        assert any("entity_embedding_v2" in q for q in donor_queries), donor_queries
-        assert any("SIMILAR_TO_v2" in q for q in donor_queries), donor_queries
-        assert any("entity_embedding_v1" in q for q in source_queries), source_queries
-        assert any("SIMILAR_TO_v1" in q for q in source_queries), source_queries
+        donor_names = donor_handler._versioned_names("v2", donor_handler.agent_id)
+        source_names = source_handler._versioned_names("v1", source_handler.agent_id)
+        assert any(donor_names["entity_embedding_prop"] in q for q in donor_queries), donor_queries
+        assert any(donor_names["relation"] in q for q in donor_queries), donor_queries
+        assert any(source_names["entity_embedding_prop"] in q for q in source_queries), source_queries
+        assert any(source_names["relation"] in q for q in source_queries), source_queries
         assert all(
             params.get("tenant_id") == "donor_tenant" for _, params in donor_session.queries
         ), donor_session.queries
@@ -865,12 +870,14 @@ if __name__ == "__main__":
         assert result == {"processed": 2}, result
         donor_queries = [q for q, _ in donor_session.queries]
         source_queries = [q for q, _ in source_session.queries]
+        donor_names = donor_handler._versioned_names("v3", donor_handler.agent_id)
+        source_names = source_handler._versioned_names("v4", source_handler.agent_id)
         assert not any("RETURN e.generation AS gen" in q for q in donor_queries), donor_queries
         assert not any("RETURN e.generation AS gen" in q for q in source_queries), source_queries
-        assert any("entity_embedding_v3" in q for q in donor_queries), donor_queries
-        assert any("SIMILAR_TO_v3" in q for q in donor_queries), donor_queries
-        assert any("entity_embedding_v4" in q for q in source_queries), source_queries
-        assert any("SIMILAR_TO_v4" in q for q in source_queries), source_queries
+        assert any(donor_names["entity_embedding_prop"] in q for q in donor_queries), donor_queries
+        assert any(donor_names["relation"] in q for q in donor_queries), donor_queries
+        assert any(source_names["entity_embedding_prop"] in q for q in source_queries), source_queries
+        assert any(source_names["relation"] in q for q in source_queries), source_queries
 
     def entity_hash(name, entity_type, tenant):
         return handler_mod.EntityExtractor.get_entity_hash(name, entity_type, tenant)

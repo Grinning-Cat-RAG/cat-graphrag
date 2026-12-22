@@ -12,19 +12,21 @@ graph that understands the Epoch queries, the shadow-build writes, the
 versioned similarity paths and the GC statements used by ``reembed_tenant``.
 
 What is verified:
-- (a) shadow-build writes ``embedding_v2`` + creates ``document_embeddings_v2``
-  index + ``SIMILAR_TO_v2`` edges while the v1 set is still fully intact;
+- (a) shadow-build writes the per-agent ``embedding_{token}_v2`` + creates
+  the per-agent v2 indexes + ``SIMILAR_TO_{token}_v2`` edges while v1 is intact;
 - (b) the flip sets the Epoch generation token to v2;
-- (c) GC drops the v1 index, deletes ``SIMILAR_TO_v1`` edges and removes
-  ``embedding_v1`` AFTER the flip (flip-before-GC order asserted);
+- (c) GC drops the agent's v1 indexes, deletes ``SIMILAR_TO_{token}_v1`` edges
+  and removes ``embedding_{token}_v1`` AFTER the flip (flip-before-GC order);
 - (d) the old v1 index is gone after GC (not usable);
 - (e) re-running the swap is safe (idempotent-ish: v2 -> v3);
-- (f) per-tenant isolation: another tenant's v1 set is untouched;
+- (f) per-tenant isolation: another tenant's per-agent v1 set is untouched and
+  its indexes survive A's GC; A's own v1 index is dropped unconditionally;
 - the swap is guarded by ``distributed_lock`` (stubbed no-op here);
 - the swap uses plain ``session.run`` — never ``execute_write``.
 """
 
 import asyncio
+import hashlib
 import os
 import re
 import sys
@@ -311,32 +313,51 @@ def _install_stubs():
 # ---------------------------------------------------------------------------
 
 
+def _token(tenant_id):
+    return hashlib.sha256(tenant_id.encode("utf-8")).hexdigest()[:16]
+
+
+def _names(tenant_id, gen, document_base="document_embeddings", entity_base="entity_embeddings"):
+    token = _token(tenant_id)
+    return {
+        "embedding_prop": f"embedding_{token}_{gen}",
+        "index": f"{document_base}_{token}_{gen}",
+        "relation": f"SIMILAR_TO_{token}_{gen}",
+        "entity_embedding_prop": f"entity_embedding_{token}_{gen}",
+        "entity_index": f"{entity_base}_{token}_{gen}",
+    }
+
+
 class _FakeGraph:
     """Stateful fake: Epoch tokens, Documents, vector indexes, SIMILAR edges."""
 
     def __init__(self):
         self.epochs = {}          # tenant_id -> generation token
-        self.docs = {}            # doc_id -> {tenant_id, content, collection, embedding_v1, embedding_v2}
+        self.docs = {}            # doc_id -> {tenant_id, content, collection, embedding_<token>_v1, ...}
         self.indexes = set()      # vector index names that exist
+        self.index_dims = {}      # vector index name -> dimensions
         self.similar = set()      # (tenant_id, relation, doc_a, doc_b)
         self.queries = []         # (query, params) across all sessions
         self.execute_write_calls = 0  # must stay 0 (no transactions)
 
     def seed_tenant(self, tenant_id, gen="v1", doc_ids=("doc1", "doc2")):
-        """Seed a tenant with v1 documents, index and SIMILAR_TO_v1 edges."""
+        """Seed a tenant with per-agent v1 documents, indexes and SIMILAR_TO edges."""
         self.epochs[tenant_id] = gen
+        names = _names(tenant_id, gen)
         for i, doc_id in enumerate(doc_ids):
             self.docs[doc_id] = {
                 "tenant_id": tenant_id,
                 "content": f"content-{doc_id}",
                 "collection": "declarative",
-                "embedding_v1": [float(i + 1), 0.0, 0.0, 0.0],
+                names["embedding_prop"]: [float(i + 1), 0.0, 0.0, 0.0],
             }
-        self.indexes.add(f"document_embeddings_{gen}")
+        self.indexes.update({names["index"], names["entity_index"]})
+        self.index_dims[names["index"]] = 4
+        self.index_dims[names["entity_index"]] = 4
         for a in doc_ids:
             for b in doc_ids:
                 if a != b:
-                    self.similar.add((tenant_id, f"SIMILAR_TO_{gen}", a, b))
+                    self.similar.add((tenant_id, names["relation"], a, b))
 
 
 class _FakeResult:
@@ -410,8 +431,21 @@ class _FakeSession:
             return _FakeResult([])
 
         # ── Shadow-build: create the versioned vector index ────────────────
+        if "SHOW INDEXES" in q:
+            return _FakeResult([
+                {
+                    "name": name,
+                    "type": "VECTOR",
+                    "options": {"indexConfig": {"vector.dimensions": dims}},
+                }
+                for name, dims in self.graph.index_dims.items()
+            ])
+
         if "CREATE VECTOR INDEX" in q:
             name = re.search(r"CREATE VECTOR INDEX (\S+) IF NOT EXISTS", q).group(1)
+            dims_match = re.search(r"`vector\.dimensions`:\s*(\d+)", q)
+            if dims_match:
+                self.graph.index_dims[name] = int(dims_match.group(1))
             self.graph.indexes.add(name)
             return _FakeResult([])
 
@@ -458,6 +492,7 @@ class _FakeSession:
         if "DROP INDEX" in q:
             name = re.search(r"DROP INDEX (\S+) IF EXISTS", q).group(1)
             self.graph.indexes.discard(name)
+            self.graph.index_dims.pop(name, None)
             return _FakeResult([])
 
         # ── GC: delete the old SIMILAR_TO edges (tenant-filtered) ──────────
@@ -544,16 +579,18 @@ def _probe_flip_state(graph, handler):
     original = handler._set_generation
 
     async def _probe(tenant_id, gen):
-        state["v1_index_present"] = "document_embeddings_v1" in graph.indexes
-        state["v2_index_present"] = "document_embeddings_v2" in graph.indexes
+        names_v1 = _names(tenant_id, "v1")
+        names_v2 = _names(tenant_id, "v2")
+        state["v1_index_present"] = names_v1["index"] in graph.indexes
+        state["v2_index_present"] = names_v2["index"] in graph.indexes
         state["v1_props"] = {
-            doc_id: "embedding_v1" in doc
+            doc_id: names_v1["embedding_prop"] in doc
             for doc_id, doc in graph.docs.items()
             if doc["tenant_id"] == tenant_id
         }
         state["v1_edges"] = {
             e for e in graph.similar
-            if e[0] == tenant_id and e[1] == "SIMILAR_TO_v1"
+            if e[0] == tenant_id and e[1] == names_v1["relation"]
         }
         await original(tenant_id, gen)
 
@@ -571,43 +608,51 @@ def test_shadow_build_writes_v2_while_v1_intact():
     graph.seed_tenant("agent_test", gen="v1")
     handler = _make_handler(graph)
     embedder = _FakeEmbedder()
+    names_v1 = _names("agent_test", "v1")
+    names_v2 = _names("agent_test", "v2")
 
     flip_state = _probe_flip_state(graph, handler)
     asyncio.run(handler.reembed_tenant("agent_test", embedder))
 
-    # (a) shadow-build: v2 written, v2 index created, SIMILAR_TO_v2 edges.
-    assert all("embedding_v2" in doc for doc in graph.docs.values()), (
-        "every tenant Document must carry embedding_v2 after the shadow build"
+    # (a) shadow-build: v2 written, v2 indexes created, v2 SIMILAR_TO edges.
+    assert all(names_v2["embedding_prop"] in doc for doc in graph.docs.values()), (
+        "every tenant Document must carry the per-agent v2 embedding after the shadow build"
     )
-    assert "document_embeddings_v2" in graph.indexes, (
-        "the v2 vector index must be created"
+    assert names_v2["index"] in graph.indexes, (
+        "the per-agent v2 document vector index must be created"
     )
-    assert any(e[1] == "SIMILAR_TO_v2" for e in graph.similar), (
-        "SIMILAR_TO_v2 edges must be computed from the new vectors"
+    assert names_v2["entity_index"] in graph.indexes, (
+        "the per-agent v2 entity vector index must be created"
+    )
+    assert any(e[1] == names_v2["relation"] for e in graph.similar), (
+        "per-agent v2 SIMILAR_TO edges must be computed from the new vectors"
     )
 
     # v1 was still fully intact at flip time (probe snapshot).
     assert flip_state["v1_index_present"], "v1 index must still exist at flip time"
     assert flip_state["v2_index_present"], "v2 index must exist before the flip"
     assert all(flip_state["v1_props"].values()), (
-        "embedding_v1 must still be present on every doc at flip time"
+        "the per-agent v1 embedding must still be present on every doc at flip time"
     )
     assert len(flip_state["v1_edges"]) > 0, (
-        "SIMILAR_TO_v1 edges must still be present at flip time"
+        "per-agent v1 SIMILAR_TO edges must still be present at flip time"
     )
 
     # (b) flip: generation token is now v2.
     assert graph.epochs["agent_test"] == "v2", "epoch must be flipped to v2"
 
-    # (c) GC after flip: v1 index dropped, SIMILAR_TO_v1 deleted, embedding_v1 removed.
-    assert "document_embeddings_v1" not in graph.indexes, (
-        "v1 index must be dropped by the GC phase"
+    # (c) GC after flip: v1 indexes dropped, v1 edges deleted, v1 prop removed.
+    assert names_v1["index"] not in graph.indexes, (
+        "the per-agent v1 document index must be dropped by the GC phase"
     )
-    assert not any(e[1] == "SIMILAR_TO_v1" for e in graph.similar), (
-        "SIMILAR_TO_v1 edges must be deleted by the GC phase"
+    assert names_v1["entity_index"] not in graph.indexes, (
+        "the per-agent v1 entity index must be dropped by the GC phase"
     )
-    assert all("embedding_v1" not in doc for doc in graph.docs.values()), (
-        "embedding_v1 property must be removed by the GC phase"
+    assert not any(e[1] == names_v1["relation"] for e in graph.similar), (
+        "per-agent v1 SIMILAR_TO edges must be deleted by the GC phase"
+    )
+    assert all(names_v1["embedding_prop"] not in doc for doc in graph.docs.values()), (
+        "the per-agent v1 embedding property must be removed by the GC phase"
     )
 
 
@@ -615,26 +660,28 @@ def test_flip_before_gc_order():
     graph = _FakeGraph()
     graph.seed_tenant("agent_test", gen="v1")
     handler = _make_handler(graph)
+    names_v1 = _names("agent_test", "v1")
+    names_v2 = _names("agent_test", "v2")
 
     asyncio.run(handler.reembed_tenant("agent_test", _FakeEmbedder()))
 
     flip_i = _query_index(graph, "SET e.generation = $gen")
-    gc_drop_i = _query_index(graph, "DROP INDEX document_embeddings_v1")
-    gc_edges_i = _query_index(graph, "SIMILAR_TO_v1")
-    gc_remove_i = _query_index(graph, "REMOVE d.embedding_v1")
+    gc_drop_i = _query_index(graph, f"DROP INDEX {names_v1['index']}")
+    gc_edges_i = _query_index(graph, names_v1["relation"])
+    gc_remove_i = _query_index(graph, f"REMOVE d.{names_v1['embedding_prop']}")
 
     assert flip_i != -1, "flip query must be recorded"
     assert gc_drop_i != -1 and gc_edges_i != -1 and gc_remove_i != -1, (
         "all three GC statements must be recorded"
     )
     assert flip_i < gc_drop_i, "flip must happen BEFORE dropping the v1 index"
-    assert flip_i < gc_edges_i, "flip must happen BEFORE deleting SIMILAR_TO_v1"
-    assert flip_i < gc_remove_i, "flip must happen BEFORE removing embedding_v1"
+    assert flip_i < gc_edges_i, "flip must happen BEFORE deleting v1 SIMILAR_TO edges"
+    assert flip_i < gc_remove_i, "flip must happen BEFORE removing the v1 embedding"
 
     # The shadow-build queries all precede the flip.
-    shadow_write_i = _query_index(graph, "SET doc.embedding_v2")
-    shadow_index_i = _query_index(graph, "CREATE VECTOR INDEX document_embeddings_v2")
-    shadow_sim_i = _query_index(graph, "MERGE (a)-[r1:SIMILAR_TO_v2")
+    shadow_write_i = _query_index(graph, f"SET doc.{names_v2['embedding_prop']}")
+    shadow_index_i = _query_index(graph, f"CREATE VECTOR INDEX {names_v2['index']}")
+    shadow_sim_i = _query_index(graph, f"MERGE (a)-[r1:{names_v2['relation']}")
     assert shadow_write_i != -1 and shadow_index_i != -1 and shadow_sim_i != -1
     assert shadow_write_i < flip_i and shadow_index_i < flip_i and shadow_sim_i < flip_i
 
@@ -643,38 +690,42 @@ def test_old_v1_not_usable_after_gc():
     graph = _FakeGraph()
     graph.seed_tenant("agent_test", gen="v1")
     handler = _make_handler(graph)
+    names_v1 = _names("agent_test", "v1")
+    names_v2 = _names("agent_test", "v2")
 
     asyncio.run(handler.reembed_tenant("agent_test", _FakeEmbedder()))
 
     # (d) the v1 index is gone — no vector search can target it anymore.
-    assert "document_embeddings_v1" not in graph.indexes
-    assert "document_embeddings_v2" in graph.indexes
+    assert names_v1["index"] not in graph.indexes
+    assert names_v2["index"] in graph.indexes
     # No v1 embedding data remains anywhere in the tenant.
-    assert not any("embedding_v1" in doc for doc in graph.docs.values())
+    assert not any(names_v1["embedding_prop"] in doc for doc in graph.docs.values())
 
 
 def test_rerun_is_safe_v2_to_v3():
     graph = _FakeGraph()
     graph.seed_tenant("agent_test", gen="v1")
     handler = _make_handler(graph)
+    names_v2 = _names("agent_test", "v2")
+    names_v3 = _names("agent_test", "v3")
 
     # (e) first swap: v1 -> v2.
     asyncio.run(handler.reembed_tenant("agent_test", _FakeEmbedder()))
     assert graph.epochs["agent_test"] == "v2"
-    assert "document_embeddings_v2" in graph.indexes
+    assert names_v2["index"] in graph.indexes
 
     # Second swap: v2 -> v3 — must not raise and must GC the v2 set.
     asyncio.run(handler.reembed_tenant("agent_test", _FakeEmbedder()))
     assert graph.epochs["agent_test"] == "v3"
-    assert "document_embeddings_v3" in graph.indexes
-    assert "document_embeddings_v2" not in graph.indexes, (
+    assert names_v3["index"] in graph.indexes
+    assert names_v2["index"] not in graph.indexes, (
         "the v2 index must be GC'd by the second swap"
     )
-    assert not any("embedding_v2" in doc for doc in graph.docs.values()), (
-        "embedding_v2 must be removed by the second swap's GC"
+    assert not any(names_v2["embedding_prop"] in doc for doc in graph.docs.values()), (
+        "the v2 embedding must be removed by the second swap's GC"
     )
-    assert all("embedding_v3" in doc for doc in graph.docs.values()), (
-        "embedding_v3 must be written by the second swap's shadow build"
+    assert all(names_v3["embedding_prop"] in doc for doc in graph.docs.values()), (
+        "the v3 embedding must be written by the second swap's shadow build"
     )
 
 
@@ -683,76 +734,102 @@ def test_per_tenant_isolation():
     graph.seed_tenant("agent_test", gen="v1", doc_ids=("doc1", "doc2"))
     graph.seed_tenant("agent_other", gen="v1", doc_ids=("doc3", "doc4"))
     handler = _make_handler(graph)
+    names_a_v1 = _names("agent_test", "v1")
+    names_a_v2 = _names("agent_test", "v2")
+    names_b_v1 = _names("agent_other", "v1")
+    names_b_v2 = _names("agent_other", "v2")
 
     asyncio.run(handler.reembed_tenant("agent_test", _FakeEmbedder()))
 
-    # (f) the other tenant's v1 set is untouched. The v1 vector index is a
-    # global Neo4j index (indexes are not tenant-scoped), and the other tenant
-    # still uses v1, so the swap's GC MUST KEEP it; every tenant-scoped piece
-    # of data (epoch token, embedding_v1 properties, SIMILAR_TO_v1 edges) also
-    # survives.
+    # (f) the other tenant's per-agent v1 set is untouched. A's own v1 index is
+    # dropped unconditionally; B's per-agent v1 document/entity indexes survive.
     assert graph.epochs["agent_other"] == "v1", "other tenant's epoch must not flip"
-    assert "document_embeddings_v1" in graph.indexes, (
-        "shared v1 index must be kept while another tenant is still on v1"
+    assert names_b_v1["index"] in graph.indexes, (
+        "agent B's per-agent v1 document index must survive agent A's GC"
     )
+    assert names_b_v1["entity_index"] in graph.indexes, (
+        "agent B's per-agent v1 entity index must survive agent A's GC"
+    )
+    assert names_a_v1["index"] not in graph.indexes, (
+        "agent A's own per-agent v1 document index must be dropped by its GC"
+    )
+    assert names_a_v1["entity_index"] not in graph.indexes
     other_docs = [d for d in graph.docs.values() if d["tenant_id"] == "agent_other"]
-    assert all("embedding_v1" in d for d in other_docs), (
-        "other tenant's embedding_v1 must survive"
+    assert all(names_b_v1["embedding_prop"] in d for d in other_docs), (
+        "other tenant's per-agent v1 embedding must survive"
     )
-    assert all("embedding_v2" not in d for d in other_docs), (
-        "other tenant's docs must not receive embedding_v2"
+    assert all(names_b_v2["embedding_prop"] not in d for d in other_docs), (
+        "other tenant's docs must not receive the v2 embedding property"
     )
-    assert not any(e[0] == "agent_other" and e[1] == "SIMILAR_TO_v2" for e in graph.similar), (
-        "other tenant must not gain SIMILAR_TO_v2 edges"
-    )
-    assert any(e[0] == "agent_other" and e[1] == "SIMILAR_TO_v1" for e in graph.similar), (
-        "other tenant's SIMILAR_TO_v1 edges must survive"
+    assert not any(
+        e[0] == "agent_other" and e[1] == names_b_v2["relation"]
+        for e in graph.similar
+    ), "other tenant must not gain v2 SIMILAR_TO edges"
+    assert any(
+        e[0] == "agent_other" and e[1] == names_b_v1["relation"]
+        for e in graph.similar
+    ), "other tenant's per-agent v1 SIMILAR_TO edges must survive"
+    assert not any("RETURN count(e) AS others" in q for q, _ in graph.queries), (
+        "per-agent GC must not query other tenants' Epoch generations"
     )
     # The swapped tenant's v2 set is present.
     assert graph.epochs["agent_test"] == "v2"
-    assert "document_embeddings_v2" in graph.indexes
+    assert names_a_v2["index"] in graph.indexes
 
 
-def test_shared_v1_index_kept_when_other_tenant_still_v1():
+def test_gc_drops_only_own_agent_indexes():
     graph = _FakeGraph()
     graph.seed_tenant("agent_test", gen="v1", doc_ids=("doc1", "doc2"))
     graph.seed_tenant("agent_other", gen="v1", doc_ids=("doc3", "doc4"))
-    graph.indexes.add("entity_embeddings_v1")
     handler = _make_handler(graph)
+    names_a_v1 = _names("agent_test", "v1")
+    names_a_v2 = _names("agent_test", "v2")
+    names_b_v1 = _names("agent_other", "v1")
 
     asyncio.run(handler.reembed_tenant("agent_test", _FakeEmbedder()))
 
     assert graph.epochs["agent_test"] == "v2", "swapping tenant moves to v2"
     assert graph.epochs["agent_other"] == "v1", "other tenant stays on v1"
-    assert "document_embeddings_v1" in graph.indexes, (
-        "document_embeddings_v1 must stay while another tenant is on v1"
+    assert names_a_v1["index"] not in graph.indexes
+    assert names_a_v1["entity_index"] not in graph.indexes
+    assert names_b_v1["index"] in graph.indexes, (
+        "agent B's per-agent v1 document index must stay"
     )
-    assert "entity_embeddings_v1" in graph.indexes, (
-        "entity_embeddings_v1 must stay while another tenant is on v1"
+    assert names_b_v1["entity_index"] in graph.indexes, (
+        "agent B's per-agent v1 entity index must stay"
     )
-    assert "document_embeddings_v2" in graph.indexes, "new v2 index is created"
+    assert names_a_v2["index"] in graph.indexes, "new v2 index is created"
     swapped_docs = [d for d in graph.docs.values() if d["tenant_id"] == "agent_test"]
-    assert all("embedding_v1" not in d for d in swapped_docs), (
-        "the swapped tenant's own embedding_v1 is still GC'd"
+    assert all(names_a_v1["embedding_prop"] not in d for d in swapped_docs), (
+        "the swapped tenant's own v1 embedding is still GC'd"
     )
     other_docs = [d for d in graph.docs.values() if d["tenant_id"] == "agent_other"]
-    assert all("embedding_v1" in d for d in other_docs), (
-        "the other tenant's embedding_v1 survives"
+    assert all(names_b_v1["embedding_prop"] in d for d in other_docs), (
+        "the other tenant's per-agent v1 embedding survives"
     )
+    assert not any(
+        names_b_v1["index"] in q
+        or names_b_v1["entity_index"] in q
+        or names_b_v1["embedding_prop"] in q
+        for q, _ in graph.queries
+    ), "agent A's swap must never reference agent B's per-agent names"
 
 
 def test_no_documents_flips_and_gcs():
     graph = _FakeGraph()
+    names_v1 = _names("agent_test", "v1")
     graph.epochs["agent_test"] = "v1"
-    graph.indexes.add("document_embeddings_v1")
+    graph.indexes.update({names_v1["index"], names_v1["entity_index"]})
+    graph.index_dims.update({names_v1["index"]: 4, names_v1["entity_index"]: 4})
     handler = _make_handler(graph)
 
     asyncio.run(handler.reembed_tenant("agent_test", _FakeEmbedder()))
 
     assert graph.epochs["agent_test"] == "v2", "empty tenant still flips the epoch"
-    assert "document_embeddings_v1" not in graph.indexes, (
-        "empty tenant still GCs the old index"
+    assert names_v1["index"] not in graph.indexes, (
+        "empty tenant still GCs the old per-agent document index"
     )
+    assert names_v1["entity_index"] not in graph.indexes
 
 
 def test_swap_uses_plain_session_run_no_execute_write():
@@ -771,11 +848,12 @@ def test_none_embedder_skips_swap():
     graph = _FakeGraph()
     graph.seed_tenant("agent_test", gen="v1")
     handler = _make_handler(graph)
+    names_v1 = _names("agent_test", "v1")
 
     asyncio.run(handler.reembed_tenant("agent_test", None))
 
     assert graph.epochs["agent_test"] == "v1", "no embedder -> no flip"
-    assert "document_embeddings_v1" in graph.indexes, "no embedder -> no GC"
+    assert names_v1["index"] in graph.indexes, "no embedder -> no GC"
 
 
 def main():
@@ -793,7 +871,7 @@ def main():
         test_old_v1_not_usable_after_gc,
         test_rerun_is_safe_v2_to_v3,
         test_per_tenant_isolation,
-        test_shared_v1_index_kept_when_other_tenant_still_v1,
+        test_gc_drops_only_own_agent_indexes,
         test_no_documents_flips_and_gcs,
         test_swap_uses_plain_session_run_no_execute_write,
         test_none_embedder_skips_swap,

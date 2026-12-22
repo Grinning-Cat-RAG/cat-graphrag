@@ -10,7 +10,10 @@ Usage:
     python cleanup_null_vectors.py --uri <neo4j_uri> --user <user> --password <password> --all-databases
 
     # Database di sistema (solo Enterprise)
-    python cleanup_null_vectors.py --uri <neo4j_uri> --user <user> --password <password> --system
+    python cleanup_null_vectors.py --uri <neo4j_uri> --user <user> --password <password> --include-system
+
+    # Un solo tenant
+    python cleanup_null_vectors.py --uri bolt://localhost:7687 --user neo4j --password password --tenant <tenant_id>
 
 Example:
     python cleanup_null_vectors.py --uri bolt://localhost:7687 --user neo4j --password password --all-databases
@@ -18,9 +21,13 @@ Example:
 
 import argparse
 import asyncio
+import os
 import sys
 
 from neo4j import AsyncGraphDatabase
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from epoch import _tenant_token, _validated_generation
 
 
 async def list_databases(session) -> list[str]:
@@ -30,114 +37,175 @@ async def list_databases(session) -> list[str]:
     return [r["name"] for r in records if r["name"] not in ["system", "neo4j"] or r["name"] == "neo4j"]
 
 
-async def cleanup_database(session, database: str, generation: str = "v1") -> dict:
-    """Controlla e pulisce un singolo database.
+async def _tenant_generations(session, tenant_id: str | None = None) -> dict[str, str]:
+    """Resolve each tenant's generation token (default v1 when no Epoch exists)."""
+    generations: dict[str, str] = {}
+    epoch_result = await session.run(
+        "MATCH (e:Epoch) WHERE e.tenant_id IS NOT NULL "
+        "RETURN e.tenant_id AS tenant_id, e.generation AS generation"
+    )
+    for record in await epoch_result.data():
+        generations[record["tenant_id"]] = record["generation"] or "v1"
+    for label in ("Document", "Entity"):
+        result = await session.run(
+            f"MATCH (n:{label}) WHERE n.tenant_id IS NOT NULL "
+            "RETURN DISTINCT n.tenant_id AS tenant_id"
+        )
+        for record in await result.data():
+            generations.setdefault(record["tenant_id"], "v1")
+    if tenant_id:
+        generations.setdefault(tenant_id, "v1")
+        return {tenant_id: generations[tenant_id]}
+    return generations
 
-    Only nodes carrying an EXPLICITLY EMPTY or broken vector are deleted
-    (``embedding_{gen} = []`` / ``entity_embedding_{gen} = []``). Nodes whose
-    versioned embedding property is simply MISSING (``IS NULL``) are legitimate
+
+async def cleanup_database(
+    session, database: str, tenant_id: str | None = None
+) -> dict:
+    """Controlla e pulisce un singolo database, per tenant e generazione agent-scoped.
+
+    Only nodes carrying an EXPLICITLY EMPTY vector are deleted, using each
+    tenant's resolved per-agent property names
+    (``embedding_{tenant_token}_{gen}`` / ``entity_embedding_{tenant_token}_{gen}``).
+    Nodes whose embedding property is simply MISSING (``IS NULL``) are legitimate
     chunks/entities stored without a vector (the two-phase ingestion) and are
-    preserved. Legacy unversioned properties (``embedding`` / ``e.embedding``)
-    are reported but never touched — the boot backfill migrates them.
+    preserved. Legacy unversioned/global properties are reported but never
+    touched.
     """
-    doc_prop = f"embedding_{generation}"
-    ent_prop = f"entity_embedding_{generation}"
     print(f"\n--- Database: {database} ---")
+    generations = await _tenant_generations(session, tenant_id)
+    total_doc = 0
+    total_ent = 0
+    tenant_rows: list[dict] = []
 
-    # Controlla documenti con embedding esplicitamente vuoto
-    doc_result = await session.run(
-        "MATCH (d:Document) WHERE d.$prop = [] RETURN count(d) AS count",
-        prop=doc_prop,
-    )
-    doc_count = await doc_result.single()
-    doc_null_count = (doc_count["count"] if doc_count else 0) or 0
+    for current_tenant, generation in sorted(generations.items()):
+        gen = _validated_generation(generation)
+        token = _tenant_token(current_tenant)
+        doc_prop = f"embedding_{token}_{gen}"
+        ent_prop = f"entity_embedding_{token}_{gen}"
 
-    # Controlla entità con embedding esplicitamente vuoto
-    ent_result = await session.run(
-        "MATCH (e:Entity) WHERE e.$prop = [] RETURN count(e) AS count",
-        prop=ent_prop,
-    )
-    ent_count = await ent_result.single()
-    ent_null_count = (ent_count["count"] if ent_count else 0) or 0
+        doc_result = await session.run(
+            f"MATCH (d:Document {{tenant_id: $tenant_id}}) "
+            f"WHERE d.{doc_prop} = [] RETURN count(d) AS count",
+            tenant_id=current_tenant,
+        )
+        doc_count = await doc_result.single()
+        doc_null_count = (doc_count["count"] if doc_count else 0) or 0
 
-    # Segnala (senza cancellare) i nodi che hanno SOLO la property legacy
-    legacy_doc = await session.run(
-        "MATCH (d:Document) WHERE d.embedding IS NOT NULL AND d.$prop IS NULL RETURN count(d) AS count",
-        prop=doc_prop,
-    )
-    legacy_doc_count = ((await legacy_doc.single()) or {}).get("count") or 0
-    legacy_ent = await session.run(
-        "MATCH (e:Entity) WHERE e.embedding IS NOT NULL AND e.$prop IS NULL RETURN count(e) AS count",
-        prop=ent_prop,
-    )
-    legacy_ent_count = ((await legacy_ent.single()) or {}).get("count") or 0
-    if legacy_doc_count or legacy_ent_count:
-        print(
-            f"  NOTE: {legacy_doc_count} doc / {legacy_ent_count} entity still carry "
-            f"only the legacy unversioned embedding property (not touched — the "
-            f"boot backfill migrates them to {doc_prop} / {ent_prop})."
+        ent_result = await session.run(
+            f"MATCH (e:Entity {{tenant_id: $tenant_id}}) "
+            f"WHERE e.{ent_prop} = [] RETURN count(e) AS count",
+            tenant_id=current_tenant,
+        )
+        ent_count = await ent_result.single()
+        ent_null_count = (ent_count["count"] if ent_count else 0) or 0
+
+        legacy_doc = await session.run(
+            f"MATCH (d:Document {{tenant_id: $tenant_id}}) "
+            f"WHERE d.embedding IS NOT NULL AND d.{doc_prop} IS NULL "
+            "RETURN count(d) AS count",
+            tenant_id=current_tenant,
+        )
+        legacy_doc_count = ((await legacy_doc.single()) or {}).get("count") or 0
+        legacy_ent = await session.run(
+            f"MATCH (e:Entity {{tenant_id: $tenant_id}}) "
+            f"WHERE e.embedding IS NOT NULL AND e.{ent_prop} IS NULL "
+            "RETURN count(e) AS count",
+            tenant_id=current_tenant,
+        )
+        legacy_ent_count = ((await legacy_ent.single()) or {}).get("count") or 0
+        if legacy_doc_count or legacy_ent_count:
+            print(
+                f"  [{current_tenant}] NOTE: {legacy_doc_count} doc / "
+                f"{legacy_ent_count} entity carry only a legacy embedding "
+                f"property (not touched; per-agent schema uses {doc_prop} / "
+                f"{ent_prop})."
+            )
+
+        if doc_null_count or ent_null_count:
+            print(
+                f"  [{current_tenant}] {gen}: documents={doc_null_count}, "
+                f"entities={ent_null_count} with empty vectors "
+                f"({doc_prop} / {ent_prop})"
+            )
+
+        if doc_null_count > 0:
+            await session.run(
+                f"MATCH (d:Document {{tenant_id: $tenant_id}}) "
+                f"WHERE d.{doc_prop} = [] DETACH DELETE d",
+                tenant_id=current_tenant,
+            )
+
+        if ent_null_count > 0:
+            await session.run(
+                f"MATCH (e:Entity {{tenant_id: $tenant_id}}) "
+                f"WHERE e.{ent_prop} = [] DETACH DELETE e",
+                tenant_id=current_tenant,
+            )
+
+        doc_check = await session.run(
+            f"MATCH (d:Document {{tenant_id: $tenant_id}}) "
+            f"WHERE d.{doc_prop} = [] RETURN count(d) AS count",
+            tenant_id=current_tenant,
+        )
+        doc_remaining = ((await doc_check.single()) or {}).get("count") or 0
+        ent_check = await session.run(
+            f"MATCH (e:Entity {{tenant_id: $tenant_id}}) "
+            f"WHERE e.{ent_prop} = [] RETURN count(e) AS count",
+            tenant_id=current_tenant,
+        )
+        ent_remaining = ((await ent_check.single()) or {}).get("count") or 0
+        remaining = doc_remaining + ent_remaining
+        if remaining > 0:
+            print(
+                f"  [{current_tenant}] ATTENZIONE: {remaining} nodi ancora con "
+                "embedding vuoto!"
+            )
+
+        total_doc += doc_null_count
+        total_ent += ent_null_count
+        tenant_rows.append(
+            {
+                "tenant_id": current_tenant,
+                "generation": gen,
+                "doc_deleted": doc_null_count,
+                "ent_deleted": ent_null_count,
+                "total": doc_null_count + ent_null_count,
+                "remaining": remaining,
+            }
         )
 
-    total = doc_null_count + ent_null_count
-
+    total = total_doc + total_ent
     if total == 0:
-        print(f"  Nessun vettore esplicitamente vuoto trovato ({doc_prop} / {ent_prop}).")
-        return {"database": database, "doc_deleted": 0, "ent_deleted": 0, "total": 0}
-
-    print(f"  Documenti con embedding vuoto: {doc_null_count}")
-    print(f"  Entità con embedding vuoto: {ent_null_count}")
-    print(f"  Totale da eliminare: {total}")
-
-    # Elimina documenti
-    if doc_null_count > 0:
-        await session.run(
-            "MATCH (d:Document) WHERE d.$prop = [] DETACH DELETE d",
-            prop=doc_prop,
-        )
-
-    # Elimina entità
-    if ent_null_count > 0:
-        await session.run(
-            "MATCH (e:Entity) WHERE e.$prop = [] DETACH DELETE e",
-            prop=ent_prop,
-        )
-
-    # Verifica
-    doc_check = await session.run(
-        "MATCH (d:Document) WHERE d.$prop = [] RETURN count(d) AS count",
-        prop=doc_prop,
-    )
-    doc_remaining = ((await doc_check.single()) or {}).get("count") or 0
-
-    ent_check = await session.run(
-        "MATCH (e:Entity) WHERE e.$prop = [] RETURN count(e) AS count",
-        prop=ent_prop,
-    )
-    ent_remaining = ((await ent_check.single()) or {}).get("count") or 0
-
-    remaining = doc_remaining + ent_remaining
-    if remaining > 0:
-        print(f"  ATTENZIONE: {remaining} nodi ancora con embedding vuoto!")
+        print("  Nessun vettore esplicitamente vuoto trovato.")
     else:
+        print(f"  Totale da eliminare: {total} ({total_doc} documenti, {total_ent} entità)")
         print(f"  Pulito: {total} nodi eliminati")
 
     return {
         "database": database,
-        "doc_deleted": doc_null_count,
-        "ent_deleted": ent_null_count,
-        "total": total
+        "doc_deleted": total_doc,
+        "ent_deleted": total_ent,
+        "total": total,
+        "tenants": tenant_rows,
     }
 
 
-async def cleanup_all_databases(uri: str, user: str, password: str, exclude_system: bool = True, generation: str = "v1") -> list[dict]:
+async def cleanup_all_databases(
+    uri: str,
+    user: str,
+    password: str,
+    exclude_system: bool = True,
+    tenant_id: str | None = None,
+) -> list[dict]:
     """Esplora e pulisce tutti i database."""
     driver = AsyncGraphDatabase.driver(uri, auth=(user, password))
 
-    # Prima ottiene la lista dei database usando il sessione di sistema
+    # Prima ottiene la lista dei database usando la sessione di sistema
     async with driver.session(database="system") as sys_session:
         result = await sys_session.run("SHOW DATABASES")
         records = await result.data()
-        
+
         databases = []
         for r in records:
             db_name = r["name"]
@@ -154,7 +222,7 @@ async def cleanup_all_databases(uri: str, user: str, password: str, exclude_syst
     for db in databases:
         try:
             async with driver.session(database=db) as session:
-                res = await cleanup_database(session, db, generation=generation)
+                res = await cleanup_database(session, db, tenant_id=tenant_id)
                 results.append(res)
         except Exception as e:
             print(f"  Errore sul database {db}: {e}")
@@ -165,19 +233,21 @@ async def cleanup_all_databases(uri: str, user: str, password: str, exclude_syst
 
 
 async def cleanup_null_vectors(
-    uri: str, 
-    user: str, 
-    password: str, 
+    uri: str,
+    user: str,
+    password: str,
     database: str | None = None,
     all_databases: bool = False,
-    generation: str = "v1",
+    tenant_id: str | None = None,
 ) -> None:
     driver = AsyncGraphDatabase.driver(uri, auth=(user, password))
 
     if all_databases:
         print("=== Controllo tutti i database ===")
-        results = await cleanup_all_databases(uri, user, password, exclude_system=True, generation=generation)
-        
+        results = await cleanup_all_databases(
+            uri, user, password, exclude_system=True, tenant_id=tenant_id
+        )
+
         print("\n" + "=" * 50)
         print("=== RIEPILOGO ===")
         print("=" * 50)
@@ -189,13 +259,13 @@ async def cleanup_null_vectors(
                 print(f"  {r['database']}: {r['total']} nodi eliminati")
                 total += r["total"]
         print(f"\nTotale nodi eliminati: {total}")
-        
+
     else:
         db = database or "neo4j"
         async with driver.session(database=db) as session:
             print(f"=== Controllo database: {db} ===\n")
-            res = await cleanup_database(session, db, generation=generation)
-            
+            res = await cleanup_database(session, db, tenant_id=tenant_id)
+
             print("\n" + "=" * 50)
             print(f"=== RIEPILOGO: {res['total']} nodi eliminati ===")
 
@@ -204,60 +274,61 @@ async def cleanup_null_vectors(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Elimina vettori nulli dal database Neo4j"
+        description="Elimina vettori nulli dal database Neo4j (per tenant/generazione)"
     )
     parser.add_argument(
-        "--uri", 
+        "--uri",
         default="bolt://localhost:7687",
-        help="URI di Neo4j (default: bolt://localhost:7687)"
+        help="URI di Neo4j (default: bolt://localhost:7687)",
     )
     parser.add_argument(
-        "--user", 
+        "--user",
         default="neo4j",
-        help="Username Neo4j (default: neo4j)"
+        help="Username Neo4j (default: neo4j)",
     )
     parser.add_argument(
-        "--password", 
+        "--password",
         required=True,
-        help="Password Neo4j"
+        help="Password Neo4j",
     )
     parser.add_argument(
-        "--database", 
+        "--database",
         default="neo4j",
-        help="Nome del database (default: neo4j)"
+        help="Nome del database (default: neo4j)",
     )
     parser.add_argument(
         "--all-databases",
         action="store_true",
-        help="Esplora e pulisci tutti i database disponibili"
+        help="Esplora e pulisci tutti i database disponibili",
     )
     parser.add_argument(
         "--include-system",
         action="store_true",
-        help="Includi il database di sistema (solo Enterprise)"
+        help="Includi il database di sistema (solo Enterprise)",
     )
     parser.add_argument(
-        "--generation",
-        default="v1",
-        help="Generazione (era) dello schema versionato: property "
-             "embedding_<gen> / entity_embedding_<gen> (default: v1)"
+        "--tenant",
+        default=None,
+        help="Limita la pulizia a un tenant_id (default: tutti i tenant)",
     )
-    
+
     args = parser.parse_args()
-    
+
     if args.all_databases and args.database != "neo4j":
         print("Errore: --all-databases e --database sono mutualmente esclusivi")
         sys.exit(1)
 
     try:
-        asyncio.run(cleanup_null_vectors(
-            args.uri, 
-            args.user, 
-            args.password, 
-            database=args.database if not args.all_databases else None,
-            all_databases=args.all_databases,
-            generation=args.generation,
-        ))
+        asyncio.run(
+            cleanup_null_vectors(
+                args.uri,
+                args.user,
+                args.password,
+                database=args.database if not args.all_databases else None,
+                all_databases=args.all_databases,
+                tenant_id=args.tenant,
+            )
+        )
     except KeyboardInterrupt:
         print("\nOperazione annullata.")
         sys.exit(1)

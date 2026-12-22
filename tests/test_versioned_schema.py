@@ -15,8 +15,9 @@ What is verified:
 - ``_read_generation`` creates an ``(:Epoch {generation: 'v1'})`` node when
   absent and always returns a non-empty string;
 - ``_set_generation`` atomically writes the new token;
-- ``_versioned_names`` resolves ``embedding_{gen}`` / ``document_embeddings_{gen}``
-  / ``SIMILAR_TO_{gen}`` correctly;
+- ``_versioned_names`` resolves per-agent ``embedding_{token}_{gen}`` /
+  ``{document_vector_index}_{token}_{gen}`` / ``SIMILAR_TO_{token}_{gen}``
+  names (token = sha256(tenant_id)[:16]) and validates the generation token;
 - ``@ensure_version`` probes the generation, rebuilds on drift and runs the
   query exactly ONCE (no retry);
 - ``@retry_on_generation_change`` re-runs the whole function once when the
@@ -28,6 +29,7 @@ What is verified:
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -296,7 +298,8 @@ class _FakeGraph:
         self.queries = []             # (query, params) across all sessions
         self.execute_write_calls = 0  # must stay 0 in the decorated paths
         # Stateful additions for the write-path / bootstrap tests:
-        self.docs = {}                # doc_id -> {tenant_id, content, collection, embedding_v1, ...}
+        self.docs = {}                # doc_id -> {tenant_id, content, collection, embedding_<token>_v1, ...}
+        self.entities = {}            # entity_id -> {tenant_id, prop...}
         self.indexes = set()          # vector index names that exist
         self.index_dims = {}          # vector index name -> dimensions
         self.collections = set()      # (tenant_id, collection_name)
@@ -385,6 +388,12 @@ class _FakeSession:
             self.graph.collections.add((tenant, params["name"]))
             return _FakeResult([])
 
+        if "DROP INDEX" in q:
+            name = re.search(r"DROP INDEX (\S+) IF EXISTS", q).group(1)
+            self.graph.indexes.discard(name)
+            self.graph.index_dims.pop(name, None)
+            return _FakeResult([])
+
         if "CREATE VECTOR INDEX" in q:  # initialize + shadow-build index creation
             name = re.search(r"CREATE VECTOR INDEX (\S+) IF NOT EXISTS", q).group(1)
             dims_match = re.search(r"`vector\.dimensions`:\s*(\d+)", q)
@@ -397,7 +406,7 @@ class _FakeSession:
         if "SET d.embedding_" in q and "$embedding" in q:
             prop = re.search(r"SET d\.(\w+) = \$embedding", q).group(1)
             doc = self.graph.docs.get(params["id"])
-            if doc is not None:
+            if doc is not None and (tenant is None or doc["tenant_id"] == tenant):
                 doc[prop] = params["embedding"]
             return _FakeResult([])
 
@@ -426,17 +435,44 @@ class _FakeSession:
         # ── Versioned data queries ─────────────────────────────────────────
         if "db.index.vector.queryNodes" in q:
             # find_similar / recall_by_vector / recall_entity_by_vector / search_in_tenant
-            return _FakeResult(self._read_rows(tenant))
+            return _FakeResult(self._read_rows(tenant, q))
 
         if "matched_count" in q:  # recall_entity_direct
-            return _FakeResult(self._read_rows(tenant))
+            return _FakeResult(self._read_rows(tenant, q))
 
         if "min_hops" in q:  # recall_entity_related
-            return _FakeResult(self._read_rows(tenant))
+            return _FakeResult(self._read_rows(tenant, q))
 
         if "MERGE (a)-[r1:SIMILAR_TO" in q:  # create_similar_rel
+            rel = re.search(r"\[r1:(\w+)\]", q).group(1)
+            point_doc = self.graph.docs.get(params["point_id"])
+            edge_tenant = point_doc.get("tenant_id") if point_doc else tenant
             for sim in params.get("similar", []):
-                self.graph.similar_to.add((tenant, params["point_id"], sim["id"]))
+                self.graph.similar_to.add(
+                    (edge_tenant, rel, params["point_id"], sim["id"])
+                )
+            return _FakeResult([])
+
+        if "DELETE r" in q and "SIMILAR_TO" in q:
+            rel = re.search(r"\[r:(\w+)\]", q).group(1)
+            self.graph.similar_to = {
+                e for e in self.graph.similar_to
+                if not (e[0] == tenant and e[1] == rel)
+            }
+            return _FakeResult([])
+
+        if "REMOVE d." in q:
+            prop = re.search(r"REMOVE d\.(\w+)", q).group(1)
+            for doc in self.graph.docs.values():
+                if doc["tenant_id"] == tenant:
+                    doc.pop(prop, None)
+            return _FakeResult([])
+
+        if "REMOVE e." in q:
+            prop = re.search(r"REMOVE e\.(\w+)", q).group(1)
+            for entity in self.graph.entities.values():
+                if entity["tenant_id"] == tenant:
+                    entity.pop(prop, None)
             return _FakeResult([])
 
         if "apoc.convert.fromJsonMap" in q:  # get_all_tenant_sources
@@ -445,43 +481,39 @@ class _FakeSession:
             return _FakeResult(self._page(self._source_rows(tenant), params))
 
         if "SKIP $skip" in q:  # get_all_tenant_points
-            rows = self._read_rows(tenant)
+            rows = self._read_rows(tenant, q)
             if "AS embedding" not in q:
                 # novec projection: the embedding column is absent
                 rows = [{k: v for k, v in r.items() if k != "embedding"} for r in rows]
             return _FakeResult(self._page(rows, params))
 
         if "WHERE d.id IN $ids" in q:  # retrieve_tenant_points
-            return _FakeResult(self._read_rows(tenant))
+            return _FakeResult(self._read_rows(tenant, q))
 
         if "BELONGS_TO" in q and "RETURN d.id AS id" in q:  # recall_tenant_memory
-            return _FakeResult(self._read_rows(tenant))
+            return _FakeResult(self._read_rows(tenant, q))
 
         raise AssertionError(f"Unhandled query in fake session:\n{q}")
 
-    def _read_rows(self, tenant):
+    def _read_rows(self, tenant, query=""):
         """Return stored tenant docs as recall rows, or the static fallback.
 
-        The existing decorated-path tests seed no documents, so they fall back
-        to ``_doc_rows()`` (unchanged behaviour). The write-path / bootstrap
-        tests store documents via ``add_point_to_tenant`` / ``initialize`` and
-        get the real stored rows back.
+        The embedding value is read from the property the query projects, so
+        legacy global/unversioned properties are ignored exactly like the real
+        per-agent schema does.
         """
         tenant_docs = [d for d in self.graph.docs.values() if d["tenant_id"] == tenant]
         if not tenant_docs:
             return _doc_rows()
+        emb_match = re.search(r"(?:doc|d)\.(\w+) AS embedding", query)
+        emb_prop = emb_match.group(1) if emb_match else None
         rows = []
         for doc in tenant_docs:
-            emb = None
-            for key in ("embedding_v1", "embedding_v2", "embedding"):
-                if key in doc:
-                    emb = doc[key]
-                    break
             rows.append({
                 "id": doc["id"],
                 "content": doc["content"],
                 "metadata": doc.get("metadata", "{}"),
-                "embedding": emb,
+                "embedding": doc.get(emb_prop) if emb_prop else None,
                 "score": 0.9,
             })
         return rows
@@ -552,6 +584,10 @@ def _make_handler(graph):
     return handler
 
 
+def _token(tenant_id):
+    return hashlib.sha256(tenant_id.encode("utf-8")).hexdigest()[:16]
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -591,16 +627,30 @@ def test_set_generation_writes_atomically():
 
 def test_versioned_names_suffixes():
     handler = _make_handler(_FakeGraph())
+    token = _token("agent_test")
 
     names = handler._versioned_names("v2")
 
     assert names == {
-        "embedding_prop": "embedding_v2",
-        "index": "document_embeddings_v2",
-        "relation": "SIMILAR_TO_v2",
-        "entity_embedding_prop": "entity_embedding_v2",
-        "entity_index": "entity_embeddings_v2",
-    }, "all five schema names must be version-suffixed"
+        "embedding_prop": f"embedding_{token}_v2",
+        "index": f"document_embeddings_{token}_v2",
+        "relation": f"SIMILAR_TO_{token}_v2",
+        "entity_embedding_prop": f"entity_embedding_{token}_v2",
+        "entity_index": f"entity_embeddings_{token}_v2",
+    }, "all five schema names must be per-agent and version-suffixed"
+
+    other = handler._versioned_names("v2", "other_agent")
+    assert other["embedding_prop"] == f"embedding_{_token('other_agent')}_v2"
+    assert other["index"] != names["index"]
+    assert other["entity_index"] != names["entity_index"]
+
+    for bad in ("", "v1; MATCH (n)", "v-1", "v 1"):
+        try:
+            handler._versioned_names(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid generation token accepted: {bad!r}")
 
 
 def test_ensure_version_probes_rebuilds_and_runs_once():
@@ -623,9 +673,10 @@ def test_ensure_version_probes_rebuilds_and_runs_once():
     assert result == "ok"
     assert len(calls) == 1, "query must run exactly once (no retry)"
     assert handler._generation == "v1", "cached generation rebuilt to v1"
-    assert handler._names["index"] == "document_embeddings_v1", (
-        "versioned index name rebuilt on drift"
+    assert handler._names["index"] == handler._versioned_names("v1")["index"], (
+        "per-agent versioned index name rebuilt on drift"
     )
+    assert f"_{_token('agent_test')}_v1" in handler._names["index"]
 
 
 def test_retry_on_generation_change_reruns_whole_fn_once():
@@ -657,27 +708,38 @@ def test_query_cache_reuses_per_gen_and_recompiles_on_drift():
     graph = _FakeGraph()
     handler = _make_handler(graph)
     handler._rebuild_for_generation("v1")
+    token = _token("agent_test")
+    names_v1 = handler._versioned_names("v1")
+    names_v2 = handler._versioned_names("v2")
 
     q1 = handler._compile_query("recall_by_vector", "v1")
     q2 = handler._compile_query("recall_by_vector", "v1")
     assert q1 is q2, "same generation -> cached cypher reused (no recompile)"
-    assert "document_embeddings_v1" in q1, "versioned index inlined"
-    assert "doc.embedding_v1" in q1, "versioned embedding property inlined"
+    assert names_v1["index"] in q1, "per-agent versioned index inlined"
+    assert f"doc.{names_v1['embedding_prop']} AS embedding" in q1, (
+        "per-agent versioned embedding property inlined"
+    )
 
     handler._rebuild_for_generation("v2")
     q3 = handler._compile_query("recall_by_vector", "v2")
     assert q3 is not q1, "drift -> recompiled for the new generation"
-    assert "document_embeddings_v2" in q3, "new index name inlined"
-    assert "doc.embedding_v2" in q3, "new embedding property inlined"
-    assert handler._query_cache["recall_by_vector"]["v1"] is q1, (
-        "the v1 entry is kept alongside the v2 entry"
+    assert names_v2["index"] in q3, "new index name inlined"
+    assert f"doc.{names_v2['embedding_prop']} AS embedding" in q3, (
+        "new embedding property inlined"
     )
+    assert handler._query_cache["recall_by_vector"][f"{token}:v1"] is q1, (
+        "the token+gen cache entry is kept alongside the v2 entry"
+    )
+    q_other = handler._compile_query("recall_by_vector", "v1", "other_agent")
+    assert q_other is not q1, "tenant token is part of the query cache identity"
+    assert handler._versioned_names("v1", "other_agent")["index"] in q_other
 
 
 def test_decorated_paths_use_plain_session_run_no_execute_write():
     graph = _FakeGraph()
     graph.epochs["agent_test"] = "v1"
     handler = _make_handler(graph)
+    names = handler._versioned_names("v1")
 
     # Single-query decorated path.
     asyncio.run(handler._recall_by_vector("declarative", [0.1, 0.2], 10))
@@ -687,19 +749,17 @@ def test_decorated_paths_use_plain_session_run_no_execute_write():
     assert graph.execute_write_calls == 0, (
         "decorated paths must use plain session.run, never execute_write"
     )
-    assert any("document_embeddings_v1" in q for q, _ in graph.queries), (
-        "versioned index name must be inlined in the compiled Cypher"
+    assert any(names["index"] in q for q, _ in graph.queries), (
+        "per-agent versioned index name must be inlined in the compiled Cypher"
     )
-    assert any("SIMILAR_TO_v1" in q for q, _ in graph.queries), (
-        "versioned SIMILAR_TO relation must be inlined"
+    assert any(names["relation"] in q for q, _ in graph.queries), (
+        "per-agent versioned SIMILAR_TO relation must be inlined"
     )
-    # create_similar_rel matches Documents by id only (no tenant_id param),
-    # so the fake records the edges under tenant=None.
     assert len(graph.similar_to) == 2, (
         "write phase recorded SIMILAR_TO edges via plain session.run"
     )
-    assert any("doc.embedding_v1" in q for q, _ in graph.queries), (
-        "versioned embedding property read must be inlined"
+    assert any(names["embedding_prop"] in q for q, _ in graph.queries), (
+        "per-agent embedding property read must be inlined"
     )
 
 
@@ -743,13 +803,21 @@ def test_add_point_writes_versioned_embedding_and_reads_find_it():
     ))
 
     assert result is not None
-    # (a) the write targeted embedding_v1 (the current generation).
-    assert graph.docs["doc1"].get("embedding_v1") == [0.1, 0.2], (
-        "add_point_to_tenant must write the versioned embedding property"
+    names = handler._versioned_names("v1")
+    # (a) the write targeted the per-agent embedding property (current generation).
+    assert graph.docs["doc1"].get(names["embedding_prop"]) == [0.1, 0.2], (
+        "add_point_to_tenant must write the per-agent versioned embedding property"
     )
     assert "embedding" not in graph.docs["doc1"], (
         "the unversioned embedding property must not be written"
     )
+    assert "embedding_v1" not in graph.docs["doc1"], (
+        "the legacy global embedding property must not be written"
+    )
+    assert any(
+        "MATCH (d:Document {id: $id, tenant_id: $tenant_id})" in q
+        for q, _ in graph.queries
+    ), "the conditional embedding write must be tenant-filtered"
     # The Epoch was created with v1.
     assert graph.epochs["agent_test"] == "v1"
 
@@ -760,16 +828,21 @@ def test_add_point_writes_versioned_embedding_and_reads_find_it():
     )
 
 
-def test_initialize_bootstraps_versioned_index_and_backfills():
+def test_initialize_ignores_legacy_global_names_without_migration():
     graph = _FakeGraph()
-    # Pre-P4 data: docs with the unversioned `embedding` property, no Epoch,
-    # no versioned index.
+    # Legacy global/unversioned data and indexes from a pre-per-agent install.
+    graph.indexes.update({"document_embeddings_v1", "entity_embeddings_v1"})
+    graph.index_dims.update({
+        "document_embeddings_v1": 2,
+        "entity_embeddings_v1": 2,
+    })
     graph.docs["doc1"] = {
         "id": "doc1",
         "tenant_id": "agent_test",
         "content": "alpha",
         "collection": "declarative",
         "embedding": [0.1, 0.2],
+        "embedding_v1": [0.1, 0.2],
     }
     handler = _make_handler(graph)
     handler._collection_names = ["declarative"]
@@ -780,60 +853,209 @@ def test_initialize_bootstraps_versioned_index_and_backfills():
     handler._connect = types.MethodType(_noop_connect, handler)
 
     asyncio.run(handler.initialize("fake-embedder", 4))
+    names = handler._versioned_names("v1", "agent_test")
 
-    # (b) the versioned index the reads will use exists.
-    assert "document_embeddings_v1" in graph.indexes, (
-        "initialize must create the versioned index for the current generation"
+    # The per-agent indexes the reads will use exist at the embedder dimensions.
+    assert graph.index_dims.get(names["index"]) == 4, (
+        "initialize must create the per-agent document index"
     )
-    # (c) the legacy unversioned embedding was backfilled into embedding_v1.
-    assert graph.docs["doc1"].get("embedding_v1") == [0.1, 0.2], (
-        "initialize must backfill the legacy unversioned embedding into embedding_v1"
+    assert graph.index_dims.get(names["entity_index"]) == 4, (
+        "initialize must create the per-agent entity index"
     )
+    # No migration: legacy data/properties and global indexes are untouched.
+    assert graph.docs["doc1"].get("embedding") == [0.1, 0.2]
+    assert graph.docs["doc1"].get("embedding_v1") == [0.1, 0.2]
+    assert names["embedding_prop"] not in graph.docs["doc1"], (
+        "initialize must not backfill legacy embeddings into per-agent properties"
+    )
+    assert graph.index_dims.get("document_embeddings_v1") == 2
+    assert graph.index_dims.get("entity_embeddings_v1") == 2
+    assert not any(
+        "DROP INDEX document_embeddings_v1" in q
+        or "DROP INDEX entity_embeddings_v1" in q
+        for q, _ in graph.queries
+    ), "per-agent boot must not drop legacy global indexes"
+    assert not any("= d.embedding" in q for q, _ in graph.queries), (
+        "per-agent boot must not run the legacy unversioned backfill"
+    )
+    # Per-agent reads target the per-agent property, never the legacy names.
+    compiled = handler._build_query("retrieve_tenant_points", "v1", "agent_test")
+    assert f"d.{names['embedding_prop']} AS embedding" in compiled
+    assert "d.embedding_v1 AS embedding" not in compiled
     # The Epoch was created with v1.
     assert graph.epochs["agent_test"] == "v1"
 
 
-def test_lazy_alignment_creates_missing_v1_index():
+def test_lazy_alignment_recreates_missing_per_agent_indexes():
     graph = _FakeGraph()
     graph.epochs["agent_test"] = "v1"
     handler = _make_handler(graph)
     handler._embedder = types.SimpleNamespace(name="fake-embedder", size=4)
     handler._collection_names = ["declarative"]
+    names = handler._versioned_names("v1", "agent_test")
 
-    # Simulate the shared v1 index having been dropped by another tenant's GC.
-    assert "document_embeddings_v1" not in graph.indexes
-    assert "entity_embeddings_v1" not in graph.indexes
+    assert names["index"] not in graph.indexes
+    assert names["entity_index"] not in graph.indexes
 
     asyncio.run(handler._align_embedder_lazy())
 
-    assert "document_embeddings_v1" in graph.indexes, (
-        "lazy alignment must CREATE a missing document_embeddings_v1 index"
+    assert names["index"] in graph.indexes, (
+        "lazy alignment must CREATE a missing per-agent document index"
     )
-    assert graph.index_dims.get("document_embeddings_v1") == 4, (
+    assert graph.index_dims.get(names["index"]) == 4, (
         "the recreated index must have the embedder's dimensions"
     )
-    assert "entity_embeddings_v1" in graph.indexes, (
-        "lazy alignment must CREATE a missing entity_embeddings_v1 index"
+    assert names["entity_index"] in graph.indexes, (
+        "lazy alignment must CREATE a missing per-agent entity index"
     )
+    assert graph.index_dims.get(names["entity_index"]) == 4
+
+
+def test_initialize_and_align_of_one_agent_do_not_touch_another():
+    graph = _FakeGraph()
+    handler_a = _make_handler(graph)
+    handler_a.agent_id = "agent_a"
+    handler_b = _make_handler(graph)
+    handler_b.agent_id = "agent_b"
+    for handler in (handler_a, handler_b):
+        handler._collection_names = ["declarative"]
+
+        async def _noop_connect(self):
+            pass
+
+        handler._connect = types.MethodType(_noop_connect, handler)
+
+    names_a1 = handler_a._versioned_names("v1", "agent_a")
+    names_b1 = handler_b._versioned_names("v1", "agent_b")
+    graph.epochs["agent_a"] = "v1"
+    graph.epochs["agent_b"] = "v1"
+    graph.indexes.update({names_b1["index"], names_b1["entity_index"]})
+    graph.index_dims.update({
+        names_b1["index"]: 8,
+        names_b1["entity_index"]: 8,
+    })
+    graph.docs["b-doc"] = {
+        "id": "b-doc",
+        "tenant_id": "agent_b",
+        "content": "beta",
+        "collection": "declarative",
+        names_b1["embedding_prop"]: [0.0] * 8,
+    }
+
+    asyncio.run(handler_a.initialize("embedder-a", 4))
+    assert graph.index_dims.get(names_a1["index"]) == 4
+    assert graph.index_dims.get(names_a1["entity_index"]) == 4
+    assert graph.index_dims.get(names_b1["index"]) == 8, (
+        "agent A's boot must not resize or drop agent B's document index"
+    )
+    assert graph.index_dims.get(names_b1["entity_index"]) == 8, (
+        "agent A's boot must not resize or drop agent B's entity index"
+    )
+    assert graph.docs["b-doc"][names_b1["embedding_prop"]] == [0.0] * 8
+    assert not any(
+        names_b1["index"] in q
+        or names_b1["entity_index"] in q
+        or names_b1["embedding_prop"] in q
+        for q, _ in graph.queries
+    ), "agent A's initialize must never reference agent B's per-agent names"
+
+    asyncio.run(handler_b.initialize("embedder-b", 8))
+    assert graph.index_dims.get(names_a1["index"]) == 4, (
+        "agent B's boot must not resize or drop agent A's document index"
+    )
+    assert graph.index_dims.get(names_a1["entity_index"]) == 4
+
+    # Lazy alignment of A (and dimension repair) stays inside A's names.
+    graph.queries.clear()
+    graph.index_dims[names_a1["index"]] = 2
+    handler_a._embedder = types.SimpleNamespace(name="embedder-a", size=4)
+    handler_a._alignment_done = False
+    asyncio.run(handler_a._align_embedder_lazy())
+    assert graph.index_dims.get(names_a1["index"]) == 4
+    assert graph.index_dims.get(names_b1["index"]) == 8
+    assert graph.index_dims.get(names_b1["entity_index"]) == 8
+    assert not any(
+        names_b1["index"] in q
+        or names_b1["entity_index"] in q
+        or names_b1["embedding_prop"] in q
+        for q, _ in graph.queries
+    ), "agent A's align must never reference agent B's per-agent names"
+
+
+def test_gc_generation_drops_only_own_agent_indexes_edges_props():
+    graph = _FakeGraph()
+    handler = _make_handler(graph)
+    handler.agent_id = "agent_a"
+    names_a = handler._versioned_names("v1", "agent_a")
+    names_b = handler._versioned_names("v1", "agent_b")
+    graph.indexes.update({
+        names_a["index"], names_a["entity_index"],
+        names_b["index"], names_b["entity_index"],
+    })
+    graph.index_dims.update({
+        names_a["index"]: 4,
+        names_a["entity_index"]: 4,
+        names_b["index"]: 4,
+        names_b["entity_index"]: 4,
+    })
+    graph.docs["a-doc"] = {
+        "id": "a-doc", "tenant_id": "agent_a", "content": "a",
+        "collection": "declarative", names_a["embedding_prop"]: [0.1],
+    }
+    graph.docs["b-doc"] = {
+        "id": "b-doc", "tenant_id": "agent_b", "content": "b",
+        "collection": "declarative", names_b["embedding_prop"]: [0.2],
+    }
+    graph.entities["a-ent"] = {
+        "tenant_id": "agent_a", names_a["entity_embedding_prop"]: [0.3],
+    }
+    graph.entities["b-ent"] = {
+        "tenant_id": "agent_b", names_b["entity_embedding_prop"]: [0.4],
+    }
+    graph.similar_to.add(("agent_a", names_a["relation"], "a-doc", "a-other"))
+    graph.similar_to.add(("agent_b", names_b["relation"], "b-doc", "b-other"))
+
+    asyncio.run(handler._gc_generation("agent_a", "v1"))
+
+    assert names_a["index"] not in graph.indexes
+    assert names_a["entity_index"] not in graph.indexes
+    assert names_a["embedding_prop"] not in graph.docs["a-doc"]
+    assert names_a["entity_embedding_prop"] not in graph.entities["a-ent"]
+    assert not any(e[0] == "agent_a" for e in graph.similar_to)
+    # Agent B survives intact.
+    assert names_b["index"] in graph.indexes
+    assert names_b["entity_index"] in graph.indexes
+    assert graph.docs["b-doc"][names_b["embedding_prop"]] == [0.2]
+    assert graph.entities["b-ent"][names_b["entity_embedding_prop"]] == [0.4]
+    assert any(e[0] == "agent_b" and e[1] == names_b["relation"] for e in graph.similar_to)
+    assert not any(
+        names_b["index"] in q
+        or names_b["entity_index"] in q
+        or names_b["embedding_prop"] in q
+        or names_b["entity_embedding_prop"] in q
+        for q, _ in graph.queries
+    ), "GC of agent A must never reference agent B's per-agent names"
 
 
 def test_build_query_get_all_tenant_points_novec_omits_embedding():
     graph = _FakeGraph()
     handler = _make_handler(graph)
+    names = handler._versioned_names("v1")
+    emb = names["embedding_prop"]
     where = "d.tenant_id = $tenant_id AND c.name = $collection_name"
 
     novec = handler._build_query(f"get_all_tenant_points:novec:{where}", "v1")
-    assert "embedding_v1" not in novec, "novec query must omit the embedding projection"
+    assert emb not in novec, "novec query must omit the embedding projection"
     assert "AS embedding" not in novec, "novec query must not alias an embedding column"
     assert "d.id AS id" in novec and "d.content AS content" in novec
     assert "d.metadata AS metadata" in novec
     assert "SKIP $skip" in novec and "LIMIT $limit" in novec
 
     vec = handler._build_query(f"get_all_tenant_points:vec:{where}", "v1")
-    assert "d.embedding_v1 AS embedding" in vec, "vec query must include the embedding"
+    assert f"d.{emb} AS embedding" in vec, "vec query must include the embedding"
 
     legacy = handler._build_query(f"get_all_tenant_points:{where}", "v1")
-    assert "d.embedding_v1 AS embedding" in legacy, (
+    assert f"d.{emb} AS embedding" in legacy, (
         "legacy key must keep including the embedding for backward compatibility"
     )
 
@@ -853,15 +1075,16 @@ def test_build_query_get_all_tenant_sources_uses_apoc_projection():
 def test_get_all_tenant_points_without_vectors_returns_none_and_no_embedding_column():
     graph = _FakeGraph()
     graph.epochs["agent_test"] = "v1"
+    handler = _make_handler(graph)
+    names = handler._versioned_names("v1")
     graph.docs["doc1"] = {
         "id": "doc1",
         "tenant_id": "agent_test",
         "content": "alpha",
         "collection": "declarative",
         "metadata": json.dumps({"source": "a.pdf"}),
-        "embedding_v1": [0.1, 0.2],
+        names["embedding_prop"]: [0.1, 0.2],
     }
-    handler = _make_handler(graph)
 
     points, next_offset = asyncio.run(
         handler.get_all_tenant_points("declarative", with_vectors=False)
@@ -871,7 +1094,7 @@ def test_get_all_tenant_points_without_vectors_returns_none_and_no_embedding_col
     assert all(p.vector is None for p in points), "with_vectors=False must yield no vector"
     novec_queries = [q for q, _ in graph.queries if "SKIP $skip" in q]
     assert novec_queries, "the paged query must have run"
-    assert all("embedding_v1" not in q for q in novec_queries), (
+    assert all(names["embedding_prop"] not in q for q in novec_queries), (
         "with_vectors=False must not request the embedding column"
     )
 
@@ -881,7 +1104,7 @@ def test_get_all_tenant_points_without_vectors_returns_none_and_no_embedding_col
     )
     assert points[0].vector == [0.1, 0.2], "with_vectors=True must return the vector"
     vec_queries = [q for q, _ in graph.queries if "SKIP $skip" in q]
-    assert any("d.embedding_v1 AS embedding" in q for q in vec_queries)
+    assert any(f"d.{names['embedding_prop']} AS embedding" in q for q in vec_queries)
 
 
 def test_get_all_tenant_sources_returns_pairs_and_pages():
@@ -928,13 +1151,15 @@ def test_get_all_tenant_sources_falls_back_when_apoc_query_raises():
     graph = _FakeGraph()
     graph.epochs["agent_test"] = "v1"
     graph.fail_apoc = True
+    handler = _make_handler(graph)
+    names = handler._versioned_names("v1")
     graph.docs["doc1"] = {
         "id": "doc1",
         "tenant_id": "agent_test",
         "content": "alpha",
         "collection": "declarative",
         "metadata": json.dumps({"source": "a.pdf"}),
-        "embedding_v1": [0.1, 0.2],
+        names["embedding_prop"]: [0.1, 0.2],
     }
     graph.docs["doc2"] = {
         "id": "doc2",
@@ -942,9 +1167,8 @@ def test_get_all_tenant_sources_falls_back_when_apoc_query_raises():
         "content": "beta",
         "collection": "declarative",
         "metadata": json.dumps({"source": "b.pdf", "chat_id": "chat1"}),
-        "embedding_v1": [0.3, 0.4],
+        names["embedding_prop"]: [0.3, 0.4],
     }
-    handler = _make_handler(graph)
 
     pairs, next_offset = asyncio.run(handler.get_all_tenant_sources("declarative"))
     assert pairs == [("a.pdf", None), ("b.pdf", "chat1")], pairs
@@ -954,7 +1178,7 @@ def test_get_all_tenant_sources_falls_back_when_apoc_query_raises():
         if "SKIP $skip" in q and "apoc.convert.fromJsonMap" not in q
     ]
     assert fallback_queries, "the fallback must use get_all_tenant_points"
-    assert all("embedding_v1" not in q for q in fallback_queries), (
+    assert all(names["embedding_prop"] not in q for q in fallback_queries), (
         "the fallback must request points without vectors"
     )
 
@@ -979,8 +1203,10 @@ def main():
         test_decorated_paths_use_plain_session_run_no_execute_write,
         test_recall_tenant_memory_from_embedding_retries_whole_orchestration,
         test_add_point_writes_versioned_embedding_and_reads_find_it,
-        test_initialize_bootstraps_versioned_index_and_backfills,
-        test_lazy_alignment_creates_missing_v1_index,
+        test_initialize_ignores_legacy_global_names_without_migration,
+        test_lazy_alignment_recreates_missing_per_agent_indexes,
+        test_initialize_and_align_of_one_agent_do_not_touch_another,
+        test_gc_generation_drops_only_own_agent_indexes_edges_props,
         test_build_query_get_all_tenant_points_novec_omits_embedding,
         test_build_query_get_all_tenant_sources_uses_apoc_projection,
         test_get_all_tenant_points_without_vectors_returns_none_and_no_embedding_column,

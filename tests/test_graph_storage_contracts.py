@@ -484,14 +484,15 @@ def test_concept_store_rerun_issues_identical_merge_queries():
 
 
 def test_similar_rel_query_is_merge_based():
-    """The SIMILAR_TO_{gen} write (epoch.py create_similar_rel) must be a
-    MERGE in both directions — re-running the graph phase for the same source
-    must not duplicate similarity edges."""
+    """The per-agent SIMILAR_TO_{token}_{gen} write (epoch.py create_similar_rel)
+    must be a MERGE in both directions — re-running the graph phase for the same
+    source must not duplicate similarity edges."""
 
     handler = _make_handler()
+    relation = handler._versioned_names("v1")["relation"]
     query = handler._compile_query("create_similar_rel", "v1")
-    assert "MERGE (a)-[r1:SIMILAR_TO_v1]->(b)" in query
-    assert "MERGE (b)-[r2:SIMILAR_TO_v1]->(a)" in query
+    assert f"MERGE (a)-[r1:{relation}]->(b)" in query
+    assert f"MERGE (b)-[r2:{relation}]->(a)" in query
     assert "CREATE (" not in query
 
 

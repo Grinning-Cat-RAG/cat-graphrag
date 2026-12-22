@@ -241,12 +241,12 @@ class FakeGraphStore:
 
         handler._ensure_connected = noop
         handler._read_generation = read_generation
+        handler.agent_id = handler.agent_id if getattr(handler, "agent_id", None) else "agent_fake"
         handler._generation = "v1"
-        handler._names = {"embedding_prop": "embedding_v1"}
+        handler._names = handler._versioned_names("v1", handler.agent_id)
         handler._get_session = lambda: _FakeSession(store)
         handler._fake_store = store
         handler.create_derived_graph_for_source = noop
-        handler.agent_id = handler.agent_id if getattr(handler, "agent_id", None) else "agent_fake"
 
         async def get_all_tenant_points(collection_name, limit=None, offset=None, metadata=None, with_vectors=True):
             # the core's contract: ``limit=None`` means every point, a limit means one page

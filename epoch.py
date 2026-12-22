@@ -5,19 +5,45 @@ every ``.py`` in the plugin folder).
 
 A single ``(:Epoch {tenant_id, generation})`` node per tenant holds the
 current generation token (e.g. ``"v1"``, ``"v2"``). All versioned schema
-names derive from it:
+names derive from it and are scoped per agent with a deterministic token:
 
-- embedding property: ``embedding_{gen}``
-- vector index: ``document_embeddings_{gen}``
-- relation: ``SIMILAR_TO_{gen}``
+- embedding property: ``embedding_{token}_{gen}``
+- vector index: ``{document_vector_index}_{token}_{gen}``
+- relation: ``SIMILAR_TO_{token}_{gen}``
 
-Queries are compiled once per generation into version-suffixed Cypher
-strings (the versioned names are INLINED, never passed as params) and cached
-in ``{query_key: {gen: compiled_cypher}}``; they are re-written only when the
-generation changes. No transactions are used anywhere in these paths.
+The token is ``sha256(tenant_id)`` truncated to 16 hex characters, so names are
+safe to inline in Cypher and never contain raw agent identifiers. Committed
+legacy global names (``embedding_{gen}``, ``document_embeddings_{gen}``,
+``entity_embeddings_{gen}`` and the unversioned ones) are left untouched and
+ignored by the per-agent schema.
+
+Queries are compiled once per (tenant token, generation) into version-suffixed
+Cypher strings (the versioned names are INLINED, never passed as params) and
+cached in ``{query_key: {"{token}:{gen}": compiled_cypher}}``; they are
+re-written only when the generation or tenant scope changes. No transactions
+are used anywhere in these paths.
 """
 
+import hashlib
+import re
 from typing import Any, Dict, Optional, cast, LiteralString
+
+
+_GENERATION_TOKEN_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+def _tenant_token(tenant_id: str) -> str:
+    """Deterministic Cypher-safe token for a tenant id."""
+    if not isinstance(tenant_id, str) or not tenant_id:
+        raise ValueError("tenant_id must be a non-empty string")
+    return hashlib.sha256(tenant_id.encode("utf-8")).hexdigest()[:16]
+
+
+def _validated_generation(gen: str) -> str:
+    """Validate the generation token before it is inlined in Cypher."""
+    if not isinstance(gen, str) or not _GENERATION_TOKEN_RE.fullmatch(gen):
+        raise ValueError(f"Invalid generation token: {gen!r}")
+    return gen
 
 
 # ── Concept-generation retrieval gates (todo 11, concurrency lifecycle) ──────
@@ -108,59 +134,75 @@ class EpochMixin:
                 gen=gen,
             )
 
-    def _versioned_names(self, gen: str) -> Dict[str, str]:
-        """Resolve the version-suffixed schema names for a generation."""
+    def _versioned_names(self, gen: str, tenant_id: Optional[str] = None) -> Dict[str, str]:
+        """Resolve the per-agent version-suffixed schema names for a generation."""
+        gen = _validated_generation(gen)
+        tenant_id = tenant_id or getattr(self, "agent_id", None)
+        if not tenant_id:
+            raise ValueError("tenant_id is required to resolve versioned schema names")
+        token = _tenant_token(tenant_id)
         return {
-            "embedding_prop": f"embedding_{gen}",
-            "index": f"{self._document_vector_index}_{gen}",
-            "relation": f"SIMILAR_TO_{gen}",
-            # Entity embeddings follow the SAME generation scheme as document
-            # embeddings, so entity vector search always targets the property
-            # and index of the CURRENT generation (no legacy `e.embedding`).
-            "entity_embedding_prop": f"entity_embedding_{gen}",
-            "entity_index": f"{self._entity_vector_index}_{gen}",
+            "embedding_prop": f"embedding_{token}_{gen}",
+            "index": f"{self._document_vector_index}_{token}_{gen}",
+            "relation": f"SIMILAR_TO_{token}_{gen}",
+            # Entity embeddings follow the SAME per-agent generation scheme as
+            # document embeddings, so entity vector search always targets the
+            # property and index of the CURRENT generation (no legacy e.embedding).
+            "entity_embedding_prop": f"entity_embedding_{token}_{gen}",
+            "entity_index": f"{self._entity_vector_index}_{token}_{gen}",
         }
 
-    def _rebuild_for_generation(self, gen: str) -> None:
+    def _rebuild_for_generation(self, gen: str, tenant_id: Optional[str] = None) -> None:
         """Re-suffix and re-cache the versioned names for a generation."""
+        tenant_id = tenant_id or self.agent_id
+        names = self._versioned_names(gen, tenant_id)
         self._generation = gen
-        self._names = self._versioned_names(gen)
+        self._names = names
 
-    def _compile_query(self, key: str, gen: str) -> str:
-        """Return the version-suffixed Cypher for (key, gen), compiled once.
+    def _compile_query(self, key: str, gen: str, tenant_id: Optional[str] = None) -> str:
+        """Return the version-suffixed Cypher for (key, tenant, gen), compiled once.
 
         The compiled string has the versioned names INLINED (not passed as
-        params), so the cache is genuinely per-generation: the same key is
-        re-written only when ``gen`` changes.
+        params), so the cache is genuinely per-tenant and per-generation: the
+        same key is re-written only when ``tenant_id`` or ``gen`` changes.
         """
+        tenant_id = tenant_id or self.agent_id
+        cache_id = f"{_tenant_token(tenant_id)}:{_validated_generation(gen)}"
         cache = getattr(self, "_query_cache", None)
         if cache is None:
             cache = self._query_cache = {}
         per_gen = cache.setdefault(key, {})
-        if gen not in per_gen:
-            per_gen[gen] = self._build_query(key, gen)
-        return per_gen[gen]
+        if cache_id not in per_gen:
+            per_gen[cache_id] = self._build_query(key, gen, tenant_id)
+        return per_gen[cache_id]
 
-    async def _run_cached(self, key: str, gen: str, params: Dict[str, Any]):
-        """Run the compiled version-suffixed query for (key, gen).
+    async def _run_cached(
+        self,
+        key: str,
+        gen: str,
+        params: Dict[str, Any],
+        tenant_id: Optional[str] = None,
+    ):
+        """Run the compiled version-suffixed query for (key, tenant, gen).
 
         Plain ``session.run`` — no transactions in the decorated paths.
         Returns the full result rows (``result.data()``).
         """
-        query = self._compile_query(key, gen)
+        query = self._compile_query(key, gen, tenant_id)
         await self._ensure_connected()
         async with self._get_session() as session:
             result = await session.run(cast(LiteralString, query), **params)
             return await result.data()
 
-    def _build_query(self, key: str, gen: str) -> str:
+    def _build_query(self, key: str, gen: str, tenant_id: Optional[str] = None) -> str:
         """Build the version-suffixed Cypher for a query key and generation.
 
-        The versioned names are inlined as literals (``d.embedding_v1``,
-        ``document_embeddings_v1``, ``[:SIMILAR_TO_v1]``) so the compiled
-        string is stable per (key, gen) and safe to cache.
+        The versioned names are inlined as literals (``d.embedding_{token}_{gen}``,
+        ``document_embeddings_{token}_{gen}``, ``[:SIMILAR_TO_{token}_{gen}]``)
+        so the compiled string is stable per (key, tenant, gen) and safe to
+        cache.
         """
-        names = self._versioned_names(gen)
+        names = self._versioned_names(gen, tenant_id)
         emb = names["embedding_prop"]
         index = names["index"]
         rel = names["relation"]

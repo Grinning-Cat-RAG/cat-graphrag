@@ -754,17 +754,15 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         return None
 
     async def _drop_vector_indexes_in_session(self, session, names: Dict[str, str] | None = None) -> None:
-        """Drops the document (and optional entity) vector index so they can be
+        """Drops the given per-agent versioned vector indexes so they can be
         recreated with the new embedder dimensions.
 
-        Drops both the legacy unversioned indexes (``document_embeddings`` /
-        ``entity_embeddings``, kept for backward cleanup of pre-P4 installs) and,
-        when ``names`` is provided, the CURRENT generation's versioned indexes.
+        Only the explicitly provided agent-scoped names are dropped; legacy
+        global/unversioned indexes are never touched by a per-agent path.
         """
-        index_names = [self._document_vector_index, self._entity_vector_index]
-        if names:
-            index_names += [names["index"], names["entity_index"]]
-        for index_name in index_names:
+        if not names:
+            return
+        for index_name in [names["index"], names["entity_index"]]:
             try:
                 # noinspection SqlNoDataSourceInspection
                 await session.run(f"DROP INDEX {index_name} IF EXISTS")
@@ -817,12 +815,25 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         log.info(f"[GraphRAG] Tenant data wiped for agent_id={self.agent_id}")
 
     async def _ensure_vector_index_in_session(self, session, index_name: str, embedding_prop: str, vector_dimensions: int, node_label: str = "Document") -> None:
-        """Creates a single vector index at the given (versioned) name.
+        """Creates a single per-agent vector index at the given name.
 
-        Scoped to one index, used by the shadow-build phase of ``reembed_tenant``
-        to create ``document_embeddings_{gen}`` on ``embedding_{gen}`` (Document)
-        or ``entity_embeddings_{gen}`` on ``entity_embedding_{gen}`` (Entity).
+        Scoped to one agent index, used by the shadow-build phase of
+        ``reembed_tenant`` and by boot/lazy alignment to create
+        ``{document_vector_index}_{token}_{gen}`` on
+        ``embedding_{token}_{gen}`` (Document) or
+        ``{entity_vector_index}_{token}_{gen}`` on
+        ``entity_embedding_{token}_{gen}`` (Entity).
+
+        An existing index of the same name with different dimensions is dropped
+        and recreated; a dimension mismatch is never silently swallowed.
         """
+        existing_dims = await self._get_index_dimensions(session, index_name)
+        if existing_dims is not None and existing_dims != vector_dimensions:
+            log.warning(
+                f"[GraphRAG] Vector index {index_name} has {existing_dims} dims "
+                f"but expected {vector_dimensions}; dropping and recreating it"
+            )
+            await session.run(cast(LiteralString, f"DROP INDEX {index_name} IF EXISTS"))
         query = f"""
         CREATE VECTOR INDEX {index_name} IF NOT EXISTS
         FOR (n:{node_label}) ON n.{embedding_prop}
@@ -842,6 +853,12 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             if "already exists" not in str(e):
                 log.error(f"{node_label} index creation warning: {e}")
                 raise e
+            existing_dims = await self._get_index_dimensions(session, index_name)
+            if existing_dims is not None and existing_dims != vector_dimensions:
+                raise RuntimeError(
+                    f"{node_label} index {index_name} exists with dimensions "
+                    f"{existing_dims}, expected {vector_dimensions}"
+                ) from e
 
     @tenant_write_locked("_create_similarity_relationships_for_gen")
     async def _create_similarity_relationships_for_gen(
@@ -855,9 +872,9 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         """Mirror of ``_create_similarity_relationships`` against an explicit
         generation (used by the shadow-build phase of ``reembed_tenant``).
 
-        Queries the ``{gen}`` vector index and writes ``SIMILAR_TO_{gen}``
-        edges via plain ``session.run`` — no transactions, exactly like the
-        decorated write path.
+        Queries the per-agent ``{gen}`` vector index and writes
+        ``SIMILAR_TO_{token}_{gen}`` edges via plain ``session.run`` — no
+        transactions, exactly like the decorated write path.
         """
         if not self._is_valid_vector(vector):
             return
@@ -872,6 +889,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                     "point_id": point_id,
                     "threshold": self._vector_similarity_threshold,
                 },
+                tenant_id=tenant_id,
             )
             if not similar:
                 return
@@ -881,7 +899,10 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 async with self._neo4j_write_semaphore:
                     async with self._get_session() as session:
                         await session.run(
-                            cast(LiteralString, self._compile_query("create_similar_rel", gen)),
+                            cast(
+                                LiteralString,
+                                self._compile_query("create_similar_rel", gen, tenant_id),
+                            ),
                             similar=similar,
                             point_id=point_id,
                         )
@@ -895,69 +916,20 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
 
     @tenant_write_locked("gc generation")
     async def _gc_generation(self, tenant_id: str, gen: str) -> None:
-        """Drop the old generation's index, SIMILAR_TO edges and embedding property.
+        """Drop the old generation's per-agent index, SIMILAR_TO edges and embedding property.
 
         Runs AFTER the epoch flip so no worker is stranded on a deleted set.
-        Every statement is tenant-filtered — other agents' graphs are never
-        touched. Vector indexes are GLOBAL in Neo4j (not tenant-scoped), so the
-        old generation's indexes are dropped ONLY when no other tenant still
-        uses that generation; otherwise they are kept.
+        Every statement is tenant-filtered and the index names are agent-scoped,
+        so other agents' graphs and indexes are never touched. The agent's old
+        index is dropped unconditionally: it carries the same tenant token and
+        generation and cannot collide with another agent.
         """
-        names = self._versioned_names(gen)
+        names = self._versioned_names(gen, tenant_id)
         async with self._get_session() as session:
-            # A shared generation index must survive while any other tenant is
-            # still on that generation. Tenants without an Epoch default to v1,
-            # so for v1 also count tenants that still have documents.
-            others_result = await session.run(
-                cast(
-                    LiteralString,
-                    "MATCH (e:Epoch {generation: $gen}) "
-                    "WHERE e.tenant_id <> $tenant_id "
-                    "RETURN count(e) AS others",
-                ),
-                tenant_id=tenant_id,
-                gen=gen,
+            await session.run(cast(LiteralString, f"DROP INDEX {names['index']} IF EXISTS"))
+            await session.run(
+                cast(LiteralString, f"DROP INDEX {names['entity_index']} IF EXISTS")
             )
-            others_record = await others_result.single()
-            other_tenants = (
-                int(others_record["others"])
-                if others_record is not None and others_record["others"] is not None
-                else 0
-            )
-            if other_tenants == 0 and gen == "v1":
-                unversioned_result = await session.run(
-                    cast(
-                        LiteralString,
-                        """
-                        MATCH (d:Document)
-                        WHERE d.tenant_id IS NOT NULL
-                          AND d.tenant_id <> $tenant_id
-                          AND NOT EXISTS {
-                              MATCH (e:Epoch {tenant_id: d.tenant_id})
-                          }
-                        RETURN count(DISTINCT d.tenant_id) AS others
-                        """,
-                    ),
-                    tenant_id=tenant_id,
-                )
-                unversioned_record = await unversioned_result.single()
-                other_tenants = (
-                    int(unversioned_record["others"])
-                    if unversioned_record is not None and unversioned_record["others"] is not None
-                    else 0
-                )
-            # Drop the old vector index (Neo4j vector indexes are immutable —
-            # the new generation carries its own index at the new dims) only if
-            # no other tenant still reads it. A kept index is harmless: it is
-            # shared by name and recreated/reused by generation.
-            if other_tenants == 0:
-                await session.run(cast(LiteralString, f"DROP INDEX {names['index']} IF EXISTS"))
-                await session.run(cast(LiteralString, f"DROP INDEX {names['entity_index']} IF EXISTS"))
-            else:
-                log.info(
-                    f"[GraphRAG] Keeping shared vector indexes for generation "
-                    f"{gen}: {other_tenants} other tenant(s) still use it"
-                )
             # Delete the old SIMILAR_TO edges (both endpoints tenant-filtered).
             await session.run(
                 cast(
@@ -996,12 +968,11 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         """Seamless shadow-swap of the tenant's embedding generation (P4, todo 12).
 
         Phase A (shadow): re-embed every stored Document of *tenant_id* with
-        ``new_embedder`` into the NEW versioned names (``embedding_{new_gen}``,
-        ``document_embeddings_{new_gen}``, ``SIMILAR_TO_{new_gen}``) while the
+        ``new_embedder`` into the NEW per-agent versioned names while the
         OLD generation stays fully intact and keeps serving reads.
         Phase B (flip): atomically set the Epoch generation token to the new
         generation (single MERGE SET).
-        Phase C (GC): AFTER the flip, drop the old index, delete the old
+        Phase C (GC): AFTER the flip, drop the agent's old index, delete the old
         SIMILAR_TO edges and remove the old embedding property.
 
         No transactions in the read paths; the shadow writes use plain
@@ -1031,7 +1002,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         """The shadow-build -> flip -> GC sequence, run under the migration lock."""
         old_gen = await self._read_generation(tenant_id)
         new_gen = self._next_generation(old_gen)
-        new_names = self._versioned_names(new_gen)
+        new_names = self._versioned_names(new_gen, tenant_id)
+        old_names = self._versioned_names(old_gen, tenant_id)
 
         # ── Phase A: shadow-build the new generation ─────────────────────
         # 1. Read every stored Document of the tenant (with its collection).
@@ -1118,7 +1090,6 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             #     embeddings are NOT recomputed on a swap — carry them forward from
             #     the old generation into the new one (same vectors, new property),
             #     and create the new entity vector index.
-            old_names = self._versioned_names(old_gen)
             async with self._get_session() as session:
                 await session.run(
                     cast(
@@ -1161,6 +1132,11 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
     async def initialize(self, embedder_name: str, embedder_size: int):
         await self._connect()
 
+        gen = await self._read_generation()
+        names = self._versioned_names(gen, self.agent_id)
+        if gen != self._generation:
+            self._rebuild_for_generation(gen, self.agent_id)
+
         # Phase 1 — constraints + embedder-change detection. LOCK SCOPE: the
         # tenant write lock covers ONLY Neo4j work. The shadow re-embed in
         # phase 2 runs OUTSIDE it (the embedder call takes minutes and must
@@ -1171,11 +1147,9 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 await self._ensure_constraints_in_session(session)
 
                 # ── Detect embedder change ────────────────────────────────
-                # 1. Dimension mismatch → the HNSW index must be dropped and
-                #    recreated (Neo4j vector indexes are immutable once created).
-                index_dims = await self._get_index_dimensions(
-                    session, self._document_vector_index
-                )
+                # 1. Dimension mismatch on THIS agent's current-generation
+                #    index → the HNSW index must be dropped and recreated.
+                index_dims = await self._get_index_dimensions(session, names["index"])
                 index_needs_rebuild = index_dims is not None and index_dims != embedder_size
 
                 # 2. Same dimension but different model → embeddings are in a
@@ -1204,11 +1178,10 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 for collection_name in self._collection_names:
                     await self.save_dump(collection_name)
 
-            # Seamless swap instead of the old full wipe: shadow-build the
-            # new generation (embedding_v2 / document_embeddings_v2 /
-            # SIMILAR_TO_v2), flip the Epoch token, then GC the old set.
-            # No downtime — the old generation keeps serving reads until
-            # the flip, and no worker is stranded because GC runs after.
+            # Seamless swap: shadow-build the new per-agent generation, flip
+            # the Epoch token, then GC the old set. No downtime — the old
+            # generation keeps serving reads until the flip, and no worker is
+            # stranded because GC runs after.
             if self._embedder is not None:
                 await self.reembed_tenant(self.agent_id, self._embedder)
             else:
@@ -1220,30 +1193,20 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         # Phase 3 — schema writes. Under the tenant write lock.
         async with acquire_tenant_write_lock(self, None, "initialize graph schema"):
             async with self._get_session() as session:
-                if index_needs_rebuild:
-                    await self._drop_vector_indexes_in_session(session)
-
-                # Always ensure indexes exist with the correct dimensions (versioned
-                # schema, todo 11 P4): the read paths query the CURRENT generation's
-                # vector indexes (document_embeddings_{gen} / entity_embeddings_{gen}
-                # on embedding_{gen} / entity_embedding_{gen}). No legacy unversioned
-                # index is created anymore — the legacy `embedding` / `e.embedding`
-                # properties only feed the one-time backfill below.
+                # Always ensure indexes exist with the correct dimensions (per-agent
+                # versioned schema): the read paths query the CURRENT generation's
+                # agent-scoped vector indexes on its agent-scoped embedding
+                # properties. No legacy unversioned index is created or dropped,
+                # and old global/unversioned data is left untouched.
                 gen = await self._read_generation()
-                if gen != self._generation:
-                    self._rebuild_for_generation(gen)
+                if gen != self._generation or not self._names:
+                    self._rebuild_for_generation(gen, self.agent_id)
                 names = self._names
-
-                if index_needs_rebuild:
-                    await self._drop_vector_indexes_in_session(session, names)
 
                 # Neo4j vector indexes are immutable: `CREATE ... IF NOT EXISTS`
                 # is a silent NO-OP when the index already exists at an OLD
-                # dimensionality. The versioned indexes are the ones all read paths
-                # actually use (find_similar / recall), so repair them synchronously
-                # HERE at boot — before any ingestion worker can race ahead and
-                # hit the dimension mismatch. embedder_size is a plain parameter,
-                # it does not require the embedder object (injected later by hooks).
+                # dimensionality. Repair THIS agent's indexes synchronously HERE
+                # at boot — before any ingestion worker can race ahead.
                 # — Document index
                 v_index_dims = await self._get_index_dimensions(session, names["index"])
                 if v_index_dims is not None and v_index_dims != embedder_size:
@@ -1259,7 +1222,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 await self._ensure_vector_index_in_session(
                     session, names["index"], names["embedding_prop"], embedder_size
                 )
-                # — Entity index (same generation scheme)
+                # — Entity index (same per-agent generation scheme)
                 ev_index_dims = await self._get_index_dimensions(session, names["entity_index"])
                 if ev_index_dims is not None and ev_index_dims != embedder_size:
                     log.warning(
@@ -1274,45 +1237,6 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 await self._ensure_vector_index_in_session(
                     session, names["entity_index"], names["entity_embedding_prop"], embedder_size, node_label="Entity"
                 )
-                # Backfill: copy the legacy unversioned `embedding` property into the
-                # current generation's property for existing documents that lack it,
-                # BUT only when the stored vector already matches the embedder dims
-                # (a stale pre-change vector in the index property would poison the
-                # vector index). Once migrated, the legacy property is REMOVED so
-                # the schema converges to the versioned-only shape. (The driver
-                # suppresses the 01N52 "property does not exist" GQL warning on a
-                # fresh database, so the IS NOT NULL filter is safe.)
-                await session.run(
-                    cast(
-                        LiteralString,
-                        f"""
-                        MATCH (d:Document {{tenant_id: $tenant_id}})
-                        WHERE d.embedding IS NOT NULL
-                          AND d.{names["embedding_prop"]} IS NULL
-                          AND size(d.embedding) = $dims
-                        SET d.{names["embedding_prop"]} = d.embedding
-                        REMOVE d.embedding
-                        """,
-                    ),
-                    tenant_id=self.agent_id,
-                    dims=embedder_size,
-                )
-                # Same one-time backfill for Entity nodes.
-                await session.run(
-                    cast(
-                        LiteralString,
-                        f"""
-                        MATCH (e:Entity {{tenant_id: $tenant_id}})
-                        WHERE e.embedding IS NOT NULL
-                          AND e.{names["entity_embedding_prop"]} IS NULL
-                          AND size(e.embedding) = $dims
-                        SET e.{names["entity_embedding_prop"]} = e.embedding
-                        REMOVE e.embedding
-                        """,
-                    ),
-                    tenant_id=self.agent_id,
-                    dims=embedder_size,
-                )
 
             # Create / update collections — always store current embedder metadata.
             async with self._get_session() as session:
@@ -1326,16 +1250,10 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             f"(embedder={embedder_name}, dims={embedder_size})"
         )
 
-    # NOTE (2026-08-31): this whole method is a CANDIDATE FOR REMOVAL.
-    # The boot-time repair in initialize() (versioned index dims vs
-    # embedder_size) already covers the dimension-mismatch case this lazy
-    # path was originally built for, and the embedder setting is GLOBAL /
-    # system-level (DEFAULT_SYSTEM_KEY) — so the multi-tenant ping-pong
-    # worry that justified the safety net is unfounded. The only remaining
-    # value would be handling a RUNTIME global embedder change (shadow
-    # re-embed v1->v2), which is arguably better delegated to the core's
-    # BillTheLizard.reembed_all. Keep until that is settled; see Hindsight
-    # "Remove lazy embedder alignment path? — pending decision".
+    # NOTE: the boot-time repair in initialize() (per-agent index dims vs
+    # embedder_size) covers the dimension-mismatch case this lazy path was
+    # originally built for. It is kept as the runtime safety net for an
+    # embedder change (shadow re-embed), using the agent's own schema names.
     async def _align_embedder_lazy(self) -> None:
         """Align the versioned schema with the current embedder, once per handler.
 
@@ -1358,9 +1276,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         - *Embedder name/size mismatch* (the collections were embedded with a
           different model, so even right-dimensioned vectors live in the wrong
           vector space): run the seamless shadow-swap ``reembed_tenant``, which
-          builds ``embedding_v2``/``document_embeddings_v2``/``SIMILAR_TO_v2``
-          first, then flips the Epoch token so readers atomically move from the
-          v1 to the v2 set.
+          builds the new per-agent generation names first, then flips the Epoch
+          token so readers atomically move from the old to the new set.
         """
         embedder = self._embedder
         if embedder is None or not getattr(self, "agent_id", None):
@@ -1372,13 +1289,13 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             if self._alignment_done:
                 return
             try:
-                gen = await self._read_generation()
-                if gen != self._generation:
-                    self._rebuild_for_generation(gen)
+                gen = await self._read_generation(self.agent_id)
+                if gen != self._generation or not self._names:
+                    self._rebuild_for_generation(gen, self.agent_id)
                 names = self._names
 
                 async with self._get_session() as session:
-                    # 1) Versioned index presence/dimension check (the current
+                    # 1) Per-agent index presence/dimension check (the current
                     #    generation's index is what read paths actually use).
                     index_dims = await self._get_index_dimensions(session, names["index"])
                     entity_index_dims = await self._get_index_dimensions(
@@ -1647,7 +1564,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         # ── Guard: zero / non-finite embedding vector ─────────────────────────
         # Qdrant (and other dense stores) cannot hold a point without a valid
         # vector, so they must drop it. The Neo4j graph, instead, CAN: the
-        # versioned schema keeps `embedding_{gen}` OPTIONAL on :Document, the
+        # per-agent versioned schema keeps the embedding property OPTIONAL on
+        # :Document, the
         # vector index simply ignores nodes without it, and the graph relations
         # (MENTIONS / RELATED_TO / PROVENANCE) still make the chunk reachable.
         # A failed/cold embedder (zero-vector fallback) must therefore NOT lose
@@ -1679,17 +1597,17 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         metadata_json = json.dumps(metadata or {})
 
         # Resolve the current generation's embedding property name (versioned
-        # schema, todo 11 P4). The write must target the SAME property the
-        # versioned read paths query (embedding_{gen}), not the bare unversioned
-        # `embedding` — otherwise new documents are invisible to the versioned
-        # vector index and the first recall returns embedding: null.
+        # schema, todo 11 P4). The write must target the SAME per-agent
+        # property the versioned read paths query, not the bare unversioned
+        # `embedding` — otherwise new documents are invisible to the
+        # versioned vector index and the first recall returns embedding: null.
         gen = await self._read_generation()
         if gen != self._generation:
             self._rebuild_for_generation(gen)
         embedding_prop = self._names["embedding_prop"]
 
         # The embedding property is set ONLY when the vector is valid: a node
-        # stored without `embedding_{gen}` is skipped by the vector index but
+        # stored without the embedding property is skipped by the vector index but
         # stays reachable via the graph (entity/relation recall, keywords).
         create_query = """
         MATCH (c:Collection {name: $collection_name, tenant_id: $tenant_id})
@@ -1731,9 +1649,10 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 await session.run(
                     cast(
                         LiteralString,
-                        f"MATCH (d:Document {{id: $id}}) SET d.{embedding_prop} = $embedding",
+                        f"MATCH (d:Document {{id: $id, tenant_id: $tenant_id}}) SET d.{embedding_prop} = $embedding",
                     ),
                     id=point_id,
+                    tenant_id=self.agent_id,
                     embedding=vector_list,
                 )
 
@@ -2780,8 +2699,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 donor_generation = await donor._peek_generation()
             if source_generation is None:
                 source_generation = await self._peek_generation()
-        donor_names = donor._versioned_names(donor_generation)
-        source_names = self._versioned_names(source_generation)
+        donor_names = donor._versioned_names(donor_generation, donor.agent_id)
+        source_names = self._versioned_names(source_generation, self.agent_id)
 
         donor_docs = await self._read_source_documents(
             donor_source, donor_collection, donor_chat_id, handler=donor,
@@ -3165,8 +3084,9 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         # the entity embedding property (a concurrent re-embed swap may have
         # flipped the Epoch token since __init__).
         gen = await self._read_generation(tenant_id)
-        if gen != self._generation:
-            self._rebuild_for_generation(gen)
+        names = self._versioned_names(gen, tenant_id)
+        if tenant_id == self.agent_id and (gen != self._generation or not self._names):
+            self._rebuild_for_generation(gen, tenant_id)
 
         # 1. Fetch every stored Document of this tenant (content = page_content).
         async with self._neo4j_write_semaphore:
@@ -3261,7 +3181,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             e.types      = [ent.type],
             e.created_at = datetime(),
             e.metadata   = ent.metadata,
-            e.{self._names["entity_embedding_prop"]} = ent.embedding
+            e.{names["entity_embedding_prop"]} = ent.embedding
         ON MATCH SET
             e.last_seen  = datetime(),
             e.name       = ent.name,
@@ -3272,8 +3192,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 ELSE e.types + ent.type
             END,
             e.metadata   = ent.metadata,
-            e.{self._names["entity_embedding_prop"]} = CASE WHEN ent.embedding IS NOT NULL
-                THEN ent.embedding ELSE e.{self._names["entity_embedding_prop"]} END
+            e.{names["entity_embedding_prop"]} = CASE WHEN ent.embedding IS NOT NULL
+                THEN ent.embedding ELSE e.{names["entity_embedding_prop"]} END
         """
 
         batch_mention_query = """
@@ -3623,6 +3543,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                     "point_id": point_id,
                     "threshold": self._vector_similarity_threshold,
                 },
+                tenant_id=self.agent_id,
             )
 
             if not similar:
@@ -3642,7 +3563,12 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 async with self._neo4j_write_semaphore:
                     async with self._get_session() as session:
                         await session.run(
-                            cast(LiteralString, self._compile_query("create_similar_rel", self._generation)),
+                            cast(
+                                LiteralString,
+                                self._compile_query(
+                                    "create_similar_rel", self._generation, self.agent_id
+                                ),
+                            ),
                             similar=similar,
                             point_id=point_id,
                         )
@@ -4556,8 +4482,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         Only active when `enable_entity_embeddings=True` and entity embeddings
         have been stored during ingestion (requires the embedder to be injected).
 
-        Versioned (todo 11, P4): the embedding property read is suffixed with
-        the current generation token (the entity index itself is not versioned).
+        Versioned (todo 11, P4): the embedding property read and the per-agent
+        entity vector index are suffixed with the current generation token.
         """
         return await self._run_cached(
             "recall_entity_by_vector",
@@ -5040,7 +4966,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             return entry[1]
 
         handler_gen = self._generation if self._generation is not None else stored_gen
-        names = self._versioned_names(stored_gen)
+        names = self._versioned_names(stored_gen, self.agent_id)
         async with self._get_session() as session:
             collection_result = await session.run(
                 cast(
@@ -5325,7 +5251,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         """
         await self._ensure_connected()
         stored_gen = await self._peek_generation()
-        names = self._versioned_names(stored_gen)
+        names = self._versioned_names(stored_gen, self.agent_id)
         embedding_prop = names["embedding_prop"]
 
         clauses, params = self._diagnose_source_filter(source, chat_id, text_points=True)
@@ -7382,8 +7308,8 @@ class Neo4jGraphRAGConfig(VectorDatabaseSettings):
     neo4j_kwargs: Dict = Field(default={}, description="Neo4j extra arguments, as a dictionary")
 
     # Vector indexes
-    document_vector_index: str = Field(default="document_embeddings", description="Name of the document vector index")
-    entity_vector_index: str = Field(default="entity_embeddings", description="Name of the entity vector index")
+    document_vector_index: str = Field(default="document_embeddings", description="Prefix for the per-agent document vector index")
+    entity_vector_index: str = Field(default="entity_embeddings", description="Prefix for the per-agent entity vector index")
     vector_similarity_threshold: float = Field(default=0.7, description="Minimum similarity score for vector search")
 
     # Entity extraction

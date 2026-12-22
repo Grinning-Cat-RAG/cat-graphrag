@@ -10,7 +10,7 @@
 - ``has_stale_visible_concepts``: visible concepts of another generation, on nodes or on edges only, per tenant;
 - a concept found again by a recompute takes the new generation and survives the flip and the GC;
 - the RELATED_TO provenance is scoped by knowledge base / chat in every deletion path (a source, a chat destroyed, a
-  whole collection), in the concept store and in the boot backfill;
+  whole collection) and in the concept store;
 - the SourceFile of a knowledge base file and of a chat file with the same name are two nodes;
 - the read-only graph checks of the maintenance ``--verify`` (``_graph_checks``) on a healthy and a broken graph.
 
@@ -56,9 +56,8 @@ if __name__ == "__main__":
             neo4j_uri=args.uri,
             neo4j_user=args.user,
             neo4j_password=args.password,
-            # Isolate the vector indexes: the live test uses a 2-dim fake embedder and the index names are
-            # GLOBAL (not tenant-scoped). Without this, `initialize` would drop/recreate the shared
-            # `document_embeddings_v1` / `entity_embeddings_v1` at 2 dims, breaking every real tenant.
+            # Per-agent versioned schema already isolates the indexes by tenant token; unique bases
+            # keep the throwaway test's names extra distinct from live agents.
             document_vector_index=f"document_embeddings_test_{uuid.uuid4().hex[:8]}",
             entity_vector_index=f"entity_embeddings_test_{uuid.uuid4().hex[:8]}",
             enable_entity_extraction=False,
@@ -105,11 +104,12 @@ if __name__ == "__main__":
             """,
             entity=f"{handler.agent_id}:{entity}", doc_ids=doc_ids, source=source,
         )
+        relation = handler._versioned_names(gen, handler.agent_id)["relation"]
         await run(
             handler,
             f"""
             MATCH (a:Document {{id: $a, tenant_id: $tenant_id}}), (b:Document {{id: $b, tenant_id: $tenant_id}})
-            MERGE (a)-[:SIMILAR_TO_{gen}]->(b)
+            MERGE (a)-[:{relation}]->(b)
             """,
             a=doc_ids[0], b=doc_ids[1],
         )
@@ -475,7 +475,9 @@ if __name__ == "__main__":
         finally:
             for h in (handler, other):
                 await run(h, "MATCH (n {tenant_id: $tenant_id}) DETACH DELETE n")
-                for index in (h._document_vector_index, h._entity_vector_index):
+                gen = await h._peek_generation(h.agent_id)
+                names = h._versioned_names(gen, h.agent_id)
+                for index in (names["index"], names["entity_index"]):
                     async with h._get_session() as session:
                         await session.run(f"DROP INDEX {index} IF EXISTS")
                 await h.close()

@@ -756,6 +756,7 @@ async def _graph_checks(handler, agent_id: str) -> list[tuple[str, bool]]:
     is left without edges, the visible concept generation is the one of the current settings."""
     await handler._ensure_connected()
     gen = await handler._read_generation(agent_id)
+    names = handler._versioned_names(gen, agent_id)
 
     async def scalar(query: str) -> Any:
         async with handler._get_session() as session:
@@ -764,7 +765,7 @@ async def _graph_checks(handler, agent_id: str) -> list[tuple[str, bool]]:
             return record["n"] if record is not None else None
 
     null_embeddings = await scalar(
-        f"MATCH (d:Document {{tenant_id: $tenant_id}}) WHERE d.embedding_{gen} IS NULL RETURN count(d) AS n"
+        f"MATCH (d:Document {{tenant_id: $tenant_id}}) WHERE d.{names['embedding_prop']} IS NULL RETURN count(d) AS n"
     )
     orphans = await scalar("MATCH (e:Entity {tenant_id: $tenant_id}) WHERE NOT (e)--() RETURN count(e) AS n")
     checks = [("no-null-embeddings", null_embeddings == 0), ("no-orphan-entities", orphans == 0)]

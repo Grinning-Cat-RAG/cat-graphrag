@@ -22,6 +22,7 @@ Run from the host venv with the core checkout on ``PYTHONPATH``:
 
 if __name__ == "__main__":
     import asyncio
+    import hashlib
     import os
     import re
     import sys
@@ -38,12 +39,13 @@ if __name__ == "__main__":
     from cat.rabbit_hole.phases import IngestionSource
 
     WRITE_RE = re.compile(r"\b(MERGE|SET|CREATE|DELETE|DROP|REMOVE)\b", re.IGNORECASE)
+    DIAG_TOKEN = hashlib.sha256(b"tenant1").hexdigest()[:16]
     WRITE_SAMPLES = [
         ("MERGE", "MERGE (e:Epoch {tenant_id: $tenant_id}) ON CREATE SET e.generation = 'v1'"),
         ("CREATE", "CREATE (e:Epoch {tenant_id: $tenant_id})"),
         ("SET", "MATCH (e:Epoch {tenant_id: $tenant_id}) SET e.generation = 'v1'"),
         ("DELETE", "MATCH (e:Epoch {tenant_id: $tenant_id}) DELETE e"),
-        ("DROP", "DROP INDEX document_embeddings_v1"),
+        ("DROP", f"DROP INDEX document_embeddings_{DIAG_TOKEN}_v1"),
         ("REMOVE", "MATCH (e:Epoch {tenant_id: $tenant_id}) REMOVE e.generation"),
     ]
 
@@ -123,14 +125,14 @@ if __name__ == "__main__":
                 doc_dims = s.get("document_index_dimensions")
                 if doc_dims is not None:
                     records.append({
-                        "name": f"document_embeddings_{gen}",
+                        "name": f"document_embeddings_{DIAG_TOKEN}_{gen}",
                         "type": "VECTOR",
                         "options": {"indexConfig": {"vector.dimensions": doc_dims}},
                     })
                 ent_dims = s.get("entity_index_dimensions")
                 if ent_dims is not None:
                     records.append({
-                        "name": f"entity_embeddings_{gen}",
+                        "name": f"entity_embeddings_{DIAG_TOKEN}_{gen}",
                         "type": "VECTOR",
                         "options": {"indexConfig": {"vector.dimensions": ent_dims}},
                     })
@@ -216,8 +218,8 @@ if __name__ == "__main__":
             "document_index_dimensions": 4,
             "entity_index_present": True,
             "entity_index_dimensions": 4,
-            "document_index_name": "document_embeddings_v1",
-            "entity_index_name": "entity_embeddings_v1",
+            "document_index_name": f"document_embeddings_{DIAG_TOKEN}_v1",
+            "entity_index_name": f"entity_embeddings_{DIAG_TOKEN}_v1",
             "stored_generation": "v1",
             "handler_generation": "v1",
             "generation_matches": True,
@@ -299,6 +301,11 @@ if __name__ == "__main__":
         assert diag["document_index_dimensions"] == 1024
         assert diag["entity_index_present"] is True
         assert diag["entity_index_dimensions"] == 1024
+        expected_names = handler._versioned_names("v1", handler.agent_id)
+        assert diag["document_index_name"] == expected_names["index"], diag
+        assert diag["entity_index_name"] == expected_names["entity_index"], diag
+        assert DIAG_TOKEN in diag["document_index_name"]
+        assert DIAG_TOKEN in diag["entity_index_name"]
         assert diag["stored_generation"] == "v1"
         assert diag["handler_generation"] == "v1"
         assert diag["generation_matches"] is True

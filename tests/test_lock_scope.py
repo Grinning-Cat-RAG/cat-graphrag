@@ -322,6 +322,7 @@ if __name__ == "__main__":
             "purge_source_graph_artifacts",
             "wipe_tenant_graph",
             "delete_tenant_points_by_ids",
+            "clone_source_graph",
             "_write_concept_gen",
             "_flip_concept_gen",
             "_gc_stale_concept_nodes",

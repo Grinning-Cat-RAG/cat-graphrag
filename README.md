@@ -255,9 +255,34 @@ The plugin exposes a `Neo4jGraphRAGConfig` settings model.
 
 | Setting                       | Default               | Description                              |
 |-------------------------------|-----------------------|------------------------------------------|
-| `document_vector_index`       | `document_embeddings` | Name of the document vector index        |
-| `entity_vector_index`         | `entity_embeddings`   | Name of the entity vector index          |
+| `document_vector_index`       | `document_embeddings` | Prefix for the per-agent document vector index (`{prefix}_{tenant_token}_{gen}`) |
+| `entity_vector_index`         | `entity_embeddings`   | Prefix for the per-agent entity vector index (`{prefix}_{tenant_token}_{gen}`) |
 | `vector_similarity_threshold` | `0.7`                 | Minimum score for vector matches         |
+
+### Per-agent versioned Neo4j schema
+
+Each agent owns its Neo4j schema names, derived from its tenant id and current
+generation token (`(:Epoch {tenant_id, generation})`):
+
+- embedding properties: `embedding_{tenant_token}_{gen}` and
+  `entity_embedding_{tenant_token}_{gen}`
+- vector indexes: `{document_vector_index}_{tenant_token}_{gen}` and
+  `{entity_vector_index}_{tenant_token}_{gen}`
+- similarity relationship type: `SIMILAR_TO_{tenant_token}_{gen}` (keeps the
+  `SIMILAR_TO_` prefix used by purge/wipe queries)
+
+`tenant_token` is the first 16 hex characters of `sha256(tenant_id)`, so raw
+agent ids are never inlined in Cypher. Two agents can run different embedder
+models or dimensions on the same generation without dropping or reusing each
+other's indexes or properties; index dimension repair (`initialize`, lazy
+alignment) and generation GC only touch the calling agent's names.
+
+There is **no data migration**: legacy global names (`embedding_{gen}`,
+`document_embeddings_{gen}`, `entity_embeddings_{gen}`, and the unversioned
+`embedding` / `document_embeddings` / `entity_embeddings`) remain untouched and
+are ignored by the new reads/writes. Run a global reingest to populate the
+per-agent names; old global names can be removed later by a separate one-time
+cleanup once verification passes.
 
 ### Entity extraction settings
 
@@ -346,6 +371,7 @@ Main relationships:
 - **`MENTIONS`**: document → entity
 - **`RELATED_TO`**: entity ↔ entity semantic relation
 - **`SIMILAR_TO`**: document ↔ document similarity relation
+  (stored per agent as `SIMILAR_TO_{tenant_token}_{gen}`)
 
 Entities are hashed using tenant ID, entity type, and normalized name so they can be reused across multiple documents.
 
@@ -395,9 +421,13 @@ This preserves shared knowledge across collections whenever entities are still r
 
 ### Embedding dimension must match
 
-The plugin validates that the running embedder size matches the configured Neo4j vector index dimension.
+The plugin validates that the running embedder size matches the configured
+Neo4j vector index dimensions of the agent's current generation.
 
-If you change embedding model size, you may need to recreate the collection or rebuild indexes.
+Each agent's indexes and vector properties are per-agent (see "Per-agent
+versioned Neo4j schema"); changing one agent's embedding model or dimension
+only rebuilds that agent's new generation. Legacy global indexes are left
+untouched and ignored.
 
 ### Neo4j is treated as a remote database
 

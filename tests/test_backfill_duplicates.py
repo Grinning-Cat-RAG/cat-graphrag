@@ -461,52 +461,24 @@ if __name__ == "__main__":
         return bool(c)
 
 
-    async def _restore_v1_indexes(db, v1_meta):
-        """Recreate any v1 vector index the reembed GC dropped by global name.
-
-        The generation swap drops v1 indexes by NAME (not tenant-scoped), so a
-        throwaway-tenant migration would leave other tenants' v1 indexes missing.
-        We restore exactly the ones that pre-existed, at their captured dims.
-        """
-        plan = [
-            ("document_embeddings_v1", "Document", "embedding_v1"),
-            ("entity_embeddings_v1", "Entity", "entity_embedding_v1"),
-        ]
-        for name, label, prop in plan:
-            dims = v1_meta.get(name)
-            if dims is None:
-                continue
-            await db.run(
-                f"CREATE VECTOR INDEX {name} IF NOT EXISTS "
-                f"FOR (n:{label}) ON n.{prop} "
-                "OPTIONS { indexConfig: { `vector.dimensions`: " + str(dims) + ", "
-                "`vector.similarity_function`: 'cosine', "
-                "`vector.hnsw.ef_construction`: 200, `vector.hnsw.m`: 16 } }"
-            )
-
-
     async def _scenario_i(mod, db, tenant, uri, user, password, database, created_v2_indexes):
         """UPDATE-THEN-SWITCH with a merged multi-type node, via the REAL reembed_tenant."""
         entity_id = _entity_hash(mod, "graphi", tenant)
 
-        # Capture pre-existing v1 index dims so GC's global index drops are restored.
-        v1_meta = {}
-        for idx in ("document_embeddings_v1", "entity_embeddings_v1"):
-            opts = await db.scalar(
-                "SHOW INDEXES YIELD name, options WHERE name = $n RETURN options AS opts",
-                "opts", n=idx,
-            )
-            if opts is not None:
-                v1_meta[idx] = _index_dim(opts)
+        handler, _close = _scoped_handler(mod, tenant, uri, user, password, database)
+        names_v1 = handler._versioned_names("v1", tenant)
+        names_v2 = handler._versioned_names("v2", tenant)
 
         await db.run("MERGE (e:Epoch {tenant_id: $t}) SET e.generation = 'v1'", t=tenant)
         await db.run("MERGE (c:Collection {name: 'declarative', tenant_id: $t})", t=tenant)
-        # Capture which v2 vector indexes pre-exist BEFORE the reembed: the
+        # Capture which per-agent v2 indexes pre-exist BEFORE the reembed: the
         # swap creates them, so checking in the finally (after the run) can
         # never see them as new and the cleanup would leak them.
         v2_pre = {
             candidate: await _index_name_exists(db, candidate)
-            for candidate in ("document_embeddings_v2", "entity_embeddings_v2")
+            for candidate in (
+                names_v2["index"], names_v2["entity_index"],
+            )
         }
         await db.run(
             "MERGE (d:Document {id: 'doc-i', tenant_id: $t}) "
@@ -523,7 +495,7 @@ if __name__ == "__main__":
             "MERGE (e:Entity {id: $id, tenant_id: $t}) "
             "SET e.name = 'graphi', e.type = 'CONCEPT', "
             "e.types = ['CONCEPT', 'TECHNOLOGY'], "
-            "e.metadata = $m, e.entity_embedding_v1 = $v1",
+            f"e.metadata = $m, e.{names_v1['entity_embedding_prop']} = $v1",
             id=entity_id, t=tenant,
             m=json.dumps({"source_documents": ["doc-i"], "confidence": 0.9}),
             v1=[0.01] * 8,
@@ -535,15 +507,8 @@ if __name__ == "__main__":
             def embed_documents(self, texts):
                 return [[0.1] * 8 for _ in texts]
 
-        handler, _close = _scoped_handler(mod, tenant, uri, user, password, database)
         handler._generation = "v1"
-        handler._names = {
-            "embedding_prop": "embedding_v1",
-            "index": "document_embeddings_v1",
-            "relation": "SIMILAR_TO_v1",
-            "entity_embedding_prop": "entity_embedding_v1",
-            "entity_index": "entity_embeddings_v1",
-        }
+        handler._names = names_v1
         handler._enable_entity_embeddings = True
         handler._embedder = _StubEmbedder()
 
@@ -551,22 +516,22 @@ if __name__ == "__main__":
             await handler.reembed_tenant(tenant, _StubEmbedder())
         finally:
             await _close()
-            # Restore the v1 indexes GC just dropped, and hand the v2 indexes we
-            # created to the global cleanup (dropped only if not pre-existing).
-            await _restore_v1_indexes(db, v1_meta)
-            for candidate in ("entity_embeddings_v2", "document_embeddings_v2"):
+            for candidate in (names_v2["index"], names_v2["entity_index"]):
                 if not v2_pre[candidate]:
                     created_v2_indexes.add(candidate)
 
         node = await db.single(
             "MATCH (e:Entity {id: $id, tenant_id: $t}) "
-            "RETURN e.entity_embedding_v2 AS v2, e.entity_embedding_v1 AS v1, "
+            f"RETURN e.{names_v2['entity_embedding_prop']} AS v2, "
+            f"e.{names_v1['entity_embedding_prop']} AS v1, "
             "e.type AS ptype, e.types AS types, e.name AS name",
             id=entity_id, t=tenant,
         )
         assert node is not None
-        assert node["v2"] is not None and len(node["v2"]) == 8, "entity_embedding_v2 must be present"
-        assert node["v1"] is None, "entity_embedding_v1 must be removed by GC"
+        assert node["v2"] is not None and len(node["v2"]) == 8, (
+            "the per-agent v2 entity embedding must be present"
+        )
+        assert node["v1"] is None, "the per-agent v1 entity embedding must be removed by GC"
         assert node["ptype"] == "CONCEPT" and node["types"] == ["CONCEPT", "TECHNOLOGY"], node
         count = await db.scalar(
             "MATCH (e:Entity {id: $id, tenant_id: $t}) RETURN count(e) AS c",
@@ -577,8 +542,14 @@ if __name__ == "__main__":
             "MATCH (e:Epoch {tenant_id: $t}) RETURN e.generation AS g", "g", t=tenant
         )
         assert gen == "v2", f"generation must be flipped to v2, got {gen}"
-        assert await _index_name_exists(db, "entity_embeddings_v2"), (
-            "entity_embeddings_v2 vector index must exist"
+        assert await _index_name_exists(db, names_v2["entity_index"]), (
+            "the per-agent v2 entity vector index must exist"
+        )
+        assert not await _index_name_exists(db, names_v1["index"]), (
+            "the per-agent v1 document index must be dropped by GC"
+        )
+        assert not await _index_name_exists(db, names_v1["entity_index"]), (
+            "the per-agent v1 entity index must be dropped by GC"
         )
 
 
