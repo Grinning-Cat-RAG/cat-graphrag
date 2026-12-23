@@ -191,14 +191,16 @@ class _GraphPhase(IngestionPhase):
         return None
 
     async def _donor_handler(self, donor: ReuseDonor, source: IngestionSource, cat):
-        """The GraphRAG handler that can read the donor's tenant: the source's own or the donor agent's.
+        """The donor cat and the GraphRAG handler that can read its tenant: the source's own or the donor agent's.
 
         The reuse key already folds the phase settings and the upstream reuse keys, so an aligned donor's graph is
         exactly the graph the source would extract. When the donor belongs to another agent, its graph is read
         through that agent's tenant-scoped handler (the current agent's handler filters by its own ``tenant_id``).
-        """
+        The donor cat is returned together with its handler so the caller keeps it alive: dropping it runs
+        ``CheshireCat.__del__`` -> ``shutdown()``, which closes the handler (and its driver) while the clone is still
+        reading the donor's graph."""
         if donor.agent_id == source.agent_id:
-            return graphrag_handler(cat)
+            return cat, graphrag_handler(cat)
         lizard = getattr(cat, "lizard", None)
         if lizard is None:
             return None
@@ -212,7 +214,10 @@ class _GraphPhase(IngestionPhase):
             return None
         if donor_cat is None:
             return None
-        return graphrag_handler(donor_cat)
+        handler = graphrag_handler(donor_cat)
+        if handler is None:
+            return None
+        return donor_cat, handler
 
     async def copy(self, donor: ReuseDonor, source: IngestionSource, cat) -> PhaseResult | None:
         """Clone the donor source's graph artifacts for the source without running the extraction.
@@ -225,9 +230,11 @@ class _GraphPhase(IngestionPhase):
         handler = graphrag_handler(cat)
         if handler is None:
             return None
-        donor_handler = await self._donor_handler(donor, source, cat)
-        if donor_handler is None:
+        donor_ref = await self._donor_handler(donor, source, cat)
+        if donor_ref is None:
             return None
+        # keep the donor cat alive for the whole copy: its finalizer shuts down the handler (closing the driver)
+        _donor_cat, donor_handler = donor_ref
         if self.id == GRAPH_SPACY_PHASE:
             # the embedding copy started the extraction tasks of the new source: its graph is cloned, not extracted
             await handler._discard_source_tasks(source.name, source.chat_id)

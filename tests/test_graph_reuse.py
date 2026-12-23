@@ -1833,6 +1833,55 @@ if __name__ == "__main__":
             assert source_env.store.actual_for(ids_b, "b.pdf") == source_env.store.expected_for(ids_b, True)
             assert snapshot_store(donor_env.store) == before_donor, "the donor graph was modified"
 
+    async def test_cross_agent_copy_keeps_the_donor_cat_alive_while_cloning():
+        async with Env() as donor_env, Env() as source_env:
+            row = await donor_env.upload("a.pdf", ["Alice met Bob"])
+            assert row["status"] == "completed", row
+            donor_doc, hash_a = donor_doc_and_hash(donor_env, "a.pdf")
+            add_source_doc(source_env, "b.pdf", donor_doc["content"], hash_a)
+
+            donor_handler = donor_env.handler
+            donor_handler.closed = False
+            original_clone = source_env.handler.clone_source_graph
+
+            async def guarded_clone(*args, **kwargs):
+                if donor_handler.closed:
+                    raise RuntimeError("Neo4j driver not initialized")
+                return await original_clone(*args, **kwargs)
+
+            source_env.handler.clone_source_graph = guarded_clone
+
+            class FinalizingDonorCat:
+                """A donor cat whose finalizer closes its handler, like CheshireCat.__del__ -> shutdown()."""
+
+                def __init__(self, handler):
+                    self.agent_key = donor_env.agent
+                    self.vector_memory_handler = handler
+
+                def __del__(self):
+                    self.vector_memory_handler.closed = True
+
+            class FinalizingLizard:
+                async def get_cheshire_cat(self, agent_id):
+                    assert agent_id == donor_env.agent
+                    # The only reference to the donor cat: dropping it here triggers __del__ immediately.
+                    return FinalizingDonorCat(donor_handler)
+
+            source_env.cat.lizard = FinalizingLizard()
+            before = snapshot_store(donor_env.store)
+
+            donor = ReuseDonor(donor_env.agent, None, "a.pdf")
+            source = IngestionSource(source_env.agent, None, "b.pdf")
+            result = await phases_mod.GraphSpacyPhase().copy(donor, source, source_env.cat)
+
+            assert result is not None and result.status == "done", result
+            assert snapshot_store(donor_env.store) == before, "the donor graph was modified"
+            source_ids = source_env.store.scoped_doc_ids("b.pdf", gf.DECLARATIVE, None)
+            assert source_ids == {"b.pdf-doc-0"}, source_ids
+            assert source_env.store.actual_for(source_ids, "b.pdf") == source_env.store.expected_for(
+                source_ids, False,
+            )
+
     tests = [
         v for k, v in dict(globals()).items()
         if k.startswith("test_") and asyncio.iscoroutinefunction(v)
