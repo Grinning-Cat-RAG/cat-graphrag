@@ -505,8 +505,13 @@ class GraphConceptPhase(_GraphPhase):
     label = "Extracting the concepts"
     depends_on = (GRAPH_SPACY_PHASE,)
     _reuse_required_upstream = (GRAPH_SPACY_PHASE, PHASE_EMBEDDING)
-    # an LLM-backed phase must not hold its source for the generic hour of ``not_ready``
-    not_ready_budget_seconds = 300.0
+    # An LLM-backed phase must not hold its source for the generic hour of
+    # ``not_ready``. The concept extraction escalates the per-source call
+    # timeout after timeouts (1x -> 2x -> 4x); at the default 180 s base timeout
+    # that sequence is 1260 s plus the two 5 s retry sleeps, so 1500 s lets the
+    # 4x attempt run instead of cutting it off at the old 300 s budget.
+    not_ready_budget_seconds = 1500.0
+    not_ready_budget_env = "CAT_INGESTION_LLM_PHASE_NOT_READY_BUDGET_SECONDS"
 
     async def settings(self, cat) -> Any:
         handler = graphrag_handler(cat)

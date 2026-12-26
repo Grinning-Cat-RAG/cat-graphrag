@@ -18,7 +18,8 @@ Covers the graph concept phase contract (``_extract_concept_relations`` /
   (k) a non-list ``concepts``/``relations`` container (``null``/``0``) is
       coerced to zero parsed items, counted as dropped, and never iterated
       into a ``TypeError``;
-  (n) a timeout -> ``not_ready`` then ``error``, never a warning;
+  (n) timeouts -> ``not_ready`` at 1x and 2x, ``error`` after the 4x timeout,
+      never a warning;
   (o) the spaCy phase ran and produced zero entities -> ``done`` with an
       ``empty-extraction`` warning and ``processed=0``;
   (p) the spaCy phase with no stored points -> ``not_ready`` (unchanged).
@@ -117,6 +118,8 @@ if __name__ == "__main__":
             id = None
             label = ""
             depends_on = ()
+            not_ready_budget_seconds = None
+            not_ready_budget_env = None
 
         class IngestionSource:
             def __init__(self, name="", chat_id=None, **kwargs):
@@ -143,6 +146,19 @@ if __name__ == "__main__":
         phases_mod.IngestionPhase = IngestionPhase
         phases_mod.IngestionSource = IngestionSource
         phases_mod.PhaseResult = PhaseResult
+        phases_mod.ReuseDonor = type("ReuseDonor", (), {})
+        phases_mod.ReuseStale = type("ReuseStale", (), {})
+
+        chunks_mod = types.ModuleType("cat.rabbit_hole.chunks")
+        rabbit.chunks = chunks_mod
+        sys.modules["cat.rabbit_hole.chunks"] = chunks_mod
+
+        diagnosis_mod = types.ModuleType("cat.rabbit_hole.diagnosis")
+        diagnosis_mod.Finding = type("Finding", (), {})
+        diagnosis_mod.PhaseDiagnosis = type("PhaseDiagnosis", (), {})
+        rabbit.diagnosis = diagnosis_mod
+        sys.modules["cat.rabbit_hole.diagnosis"] = diagnosis_mod
+
         rabbit.phases = phases_mod
         sys.modules["cat.rabbit_hole.phases"] = phases_mod
         return phases_mod
@@ -182,6 +198,28 @@ if __name__ == "__main__":
         cat_mod.services = services
         _install_structured_llm_stub(services)
         _install_rabbit_hole_stub()
+
+        factory = types.ModuleType("cat.services.factory")
+        factory.__path__ = []
+        sys.modules["cat.services.factory"] = factory
+        services.factory = factory
+        embedder = types.ModuleType("cat.services.factory.embedder")
+        embedder.embedding_size = lambda *a, **kwargs: 0
+        sys.modules["cat.services.factory.embedder"] = embedder
+        factory.embedder = embedder
+
+        db = types.ModuleType("cat.db")
+        db.__path__ = []
+        sys.modules["cat.db"] = db
+        cruds = types.ModuleType("cat.db.cruds")
+        cruds.__path__ = []
+        sys.modules["cat.db.cruds"] = cruds
+        db.cruds = cruds
+        ingestions = types.ModuleType("cat.db.cruds.ingestions")
+        ingestions.get_status = lambda *a, **kwargs: None
+        ingestions.reset_phase_entries = lambda *a, **kwargs: None
+        sys.modules["cat.db.cruds.ingestions"] = ingestions
+        cruds.ingestions = ingestions
 
         memory = types.ModuleType("cat.services.memory")
         memory.__path__ = []
@@ -640,8 +678,9 @@ if __name__ == "__main__":
         print("PASS (k) non-iterable concepts container -> error, dropped>=1")
 
     async def test_n_timeout_is_not_ready_then_error():
-        """A timeout is a "could not run" failure: ``not_ready`` on the first
-        attempt, ``error`` afterwards — never the empty-extraction warning."""
+        """A timeout escalates 1x -> 2x -> 4x: ``not_ready`` for the first two
+        attempts, terminal ``error`` after the 4x attempt times out — never the
+        empty-extraction warning."""
         _reset_fake()
         _FakeStructuredLLM.behavior = lambda: (_ for _ in ()).throw(
             TimeoutError("deadline exceeded")
@@ -655,14 +694,67 @@ if __name__ == "__main__":
             second = await handler._extract_concept_relations(
                 "src-n", _points(), llm=object()
             )
+            third = await handler._extract_concept_relations(
+                "src-n", _points(), llm=object()
+            )
 
         assert first["status"] == "not_ready", first
         assert first.get("warnings") is None, first
-        assert second["status"] == "error", second
-        assert "timed out" in (second.get("reason") or ""), second
+        assert second["status"] == "not_ready", second
         assert second.get("warnings") is None, second
+        assert third["status"] == "error", third
+        assert "timed out" in (third.get("reason") or ""), third
+        assert third.get("warnings") is None, third
+        assert _FakeStructuredLLM.calls == 3, _FakeStructuredLLM.calls
         handler._store_concept_relations.assert_not_awaited()
-        print("PASS (n) timeout -> not_ready then error, never a warning")
+        print("PASS (n) timeout escalates 1x -> 2x -> 4x, then error")
+
+    async def test_n2_timeout_success_resets_escalation():
+        """A successful extraction after a timeout clears the escalation: the
+        next timeout starts again from the base 1x timeout."""
+        _reset_fake()
+        product = {
+            "concepts": [{"type": "CONCEPT", "text": "Algebra"}],
+            "relations": [
+                {
+                    "type": "RELATED_TO",
+                    "origin": "Algebra",
+                    "destination": "Calculus",
+                    "text": "Algebra precedes Calculus",
+                }
+            ],
+        }
+        sequence = [
+            TimeoutError("deadline exceeded"),
+            _Result(product, json.dumps(product)),
+            TimeoutError("deadline exceeded"),
+        ]
+
+        def behavior():
+            item = sequence.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        _FakeStructuredLLM.behavior = behavior
+        handler = _make_handler()
+
+        with patch.object(graphrag_handler, "StructuredLLM", _FakeStructuredLLM):
+            first = await handler._extract_concept_relations(
+                "src-n2", _points(), llm=object()
+            )
+            second = await handler._extract_concept_relations(
+                "src-n2", _points(), llm=object()
+            )
+            third = await handler._extract_concept_relations(
+                "src-n2", _points(), llm=object()
+            )
+
+        assert first["status"] == "not_ready", first
+        assert second["status"] == "done", second
+        assert third["status"] == "not_ready", third
+        assert "timed out" in (third.get("reason") or ""), third
+        print("PASS (n2) timeout success resets the escalation state")
 
     async def test_o_spacy_zero_entities_is_done_with_warning():
         """The spaCy phase RAN and produced zero entities -> ``done`` with an
@@ -990,6 +1082,7 @@ if __name__ == "__main__":
         await test_i_disabled_feature_is_skipped_not_done()
         await test_k_non_iterable_container_is_dropped_not_raised()
         await test_n_timeout_is_not_ready_then_error()
+        await test_n2_timeout_success_resets_escalation()
         await test_o_spacy_zero_entities_is_done_with_warning()
         await test_p_spacy_no_points_is_an_error()
         await test_q_card_binary_segments_alone_are_skipped_input()

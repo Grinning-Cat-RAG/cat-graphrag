@@ -13,7 +13,15 @@ the phase ``processing`` forever. These cases lock the fix:
   (e) streaming is disabled AND reasoning is turned off for the structured
       call (the view passed to ``StructuredLLM`` carries a falsy ``stream`` kwarg
       and the OpenRouter ``reasoning`` override), while the original LLM object
-      is left unmodified.
+      is left unmodified;
+  (j) consecutive timeouts escalate the per-source call timeout 1x -> 2x -> 4x
+      and a timeout at 4x is terminal ``error``;
+  (k) a non-timeout failure (length-limit/unparsable raw, transient client
+      failure) leaves the current timeout multiplier unchanged;
+  (l) a terminal success clears the per-source escalation state;
+  (m) the escalation state is isolated per source;
+  (n) the concept phase's not-ready budget fits a 1x + 2x + 4x sequence plus
+      retry sleeps at the default base timeout.
 
 The Cat plugin loader imports every ``.py`` under a plugin folder at
 activation, so this whole file is inert on import: every import, class and
@@ -125,6 +133,79 @@ if __name__ == "__main__":
         cat_mod.services = services
         _install_structured_llm_stub(services)
 
+        factory = types.ModuleType("cat.services.factory")
+        factory.__path__ = []
+        sys.modules["cat.services.factory"] = factory
+        services.factory = factory
+        embedder = types.ModuleType("cat.services.factory.embedder")
+        embedder.embedding_size = lambda *a, **kwargs: 0
+        sys.modules["cat.services.factory.embedder"] = embedder
+        factory.embedder = embedder
+
+        db = types.ModuleType("cat.db")
+        db.__path__ = []
+        sys.modules["cat.db"] = db
+        cruds = types.ModuleType("cat.db.cruds")
+        cruds.__path__ = []
+        sys.modules["cat.db.cruds"] = cruds
+        db.cruds = cruds
+        ingestions = types.ModuleType("cat.db.cruds.ingestions")
+        ingestions.get_status = lambda *a, **kwargs: None
+        ingestions.reset_phase_entries = lambda *a, **kwargs: None
+        sys.modules["cat.db.cruds.ingestions"] = ingestions
+        cruds.ingestions = ingestions
+
+        rabbit = types.ModuleType("cat.rabbit_hole")
+        rabbit.__path__ = []
+        sys.modules["cat.rabbit_hole"] = rabbit
+        chunks = types.ModuleType("cat.rabbit_hole.chunks")
+        sys.modules["cat.rabbit_hole.chunks"] = chunks
+        rabbit.chunks = chunks
+        diagnosis = types.ModuleType("cat.rabbit_hole.diagnosis")
+        diagnosis.Finding = type("Finding", (), {})
+        diagnosis.PhaseDiagnosis = type("PhaseDiagnosis", (), {})
+        sys.modules["cat.rabbit_hole.diagnosis"] = diagnosis
+        rabbit.diagnosis = diagnosis
+        phases_mod = types.ModuleType("cat.rabbit_hole.phases")
+        phases_mod.PHASE_EMBEDDING = "embedding"
+
+        class _IngestionPhase:
+            id = None
+            label = ""
+            depends_on = ()
+            not_ready_budget_seconds = None
+            not_ready_budget_env = None
+
+        class _IngestionSource:
+            def __init__(self, name="", chat_id=None, **kwargs):
+                self.name = name
+                self.chat_id = chat_id
+
+        class _PhaseResult:
+            def __init__(
+                self,
+                status,
+                reason=None,
+                retry_after=None,
+                processed=None,
+                expected=None,
+                warnings=None,
+            ):
+                self.status = status
+                self.reason = reason
+                self.retry_after = retry_after
+                self.processed = processed
+                self.expected = expected
+                self.warnings = warnings
+
+        phases_mod.IngestionPhase = _IngestionPhase
+        phases_mod.IngestionSource = _IngestionSource
+        phases_mod.PhaseResult = _PhaseResult
+        phases_mod.ReuseDonor = type("ReuseDonor", (), {})
+        phases_mod.ReuseStale = type("ReuseStale", (), {})
+        sys.modules["cat.rabbit_hole.phases"] = phases_mod
+        rabbit.phases = phases_mod
+
         memory = types.ModuleType("cat.services.memory")
         memory.__path__ = []
         sys.modules["cat.services.memory"] = memory
@@ -221,6 +302,7 @@ if __name__ == "__main__":
     sys.modules[PKG] = _pkg
 
     graphrag_handler = importlib.import_module(f"{PKG}.graphrag_handler")
+    phases = importlib.import_module(f"{PKG}.phases")
 
     # ------------------------------------------------------------------
     # Fakes / helpers
@@ -251,6 +333,50 @@ if __name__ == "__main__":
         async def run(self, prompt, llm, output_model):
             type(self).calls += 1
             await asyncio.Event().wait()
+
+    class _ScriptedStructuredLLM:
+        """Raise/return the scripted action for each successive structured call."""
+
+        script = []
+        calls = 0
+
+        async def run(self, prompt, llm, output_model):
+            type(self).calls += 1
+            action = type(self).script.pop(0)
+            if isinstance(action, BaseException):
+                raise action
+            if action == "success":
+                return _Result(_PRODUCT, json.dumps(_PRODUCT))
+            if action == "hang":
+                await asyncio.Event().wait()
+            return action
+
+    async def _run_scripted(handler, source, attempts, script):
+        _ScriptedStructuredLLM.script = list(script)
+        _ScriptedStructuredLLM.calls = 0
+        recorded = []
+        real_wait_for = graphrag_handler.asyncio.wait_for
+
+        async def _recording_wait_for(awaitable, timeout):
+            recorded.append(timeout)
+            return await real_wait_for(awaitable, timeout)
+
+        outcomes = []
+        with patch.object(
+            graphrag_handler.asyncio, "wait_for", _recording_wait_for
+        ), patch.object(
+            graphrag_handler, "StructuredLLM", _ScriptedStructuredLLM
+        ):
+            for attempt in attempts:
+                outcomes.append(
+                    await handler._llm_extract_relations(
+                        "text", llm=object(), attempt=attempt, source=source
+                    )
+                )
+        return outcomes, recorded
+
+    def _timeout_error():
+        return TimeoutError("deadline exceeded")
 
     class _FastStructuredLLM:
         async def run(self, prompt, llm, output_model):
@@ -388,26 +514,27 @@ if __name__ == "__main__":
 
     async def test_b_budget_exhausted_is_error_naming_timeout():
         handler = _make_handler()
-        _set_env("0.05")
+        _set_env("10")
         try:
-            with patch.object(
-                graphrag_handler, "StructuredLLM", _HangingStructuredLLM
-            ):
-                first = await handler._llm_extract_relations(
-                    "text", llm=object(), attempt=1
-                )
-                second = await handler._llm_extract_relations(
-                    "text", llm=object(), attempt=2
-                )
+            outcomes, recorded = await _run_scripted(
+                handler,
+                "src-b",
+                [1, 2, 3],
+                [_timeout_error(), _timeout_error(), _timeout_error()],
+            )
         finally:
             _set_env(None)
 
+        first, second, third = outcomes
         assert first["status"] == "not_ready", first
-        assert second["status"] == "error", second
-        reason = (second.get("reason") or "").lower()
-        assert "timed out" in reason, second
-        assert "2 attempt" in reason, second
-        print("PASS (b) budget exhausted -> error naming the timeout")
+        assert second["status"] == "not_ready", second
+        assert third["status"] == "error", third
+        assert recorded == [10.0, 20.0, 40.0], recorded
+        reason = (third.get("reason") or "").lower()
+        assert "timed out" in reason, third
+        assert "40s" in reason, third
+        assert "3 attempt" in reason, third
+        print("PASS (b) 4x timeout exhausted -> error naming the timeout and attempts")
 
     async def test_c_fast_llm_still_done_with_product():
         handler = _make_handler()
@@ -577,6 +704,111 @@ if __name__ == "__main__":
         )
         print("PASS (i) reasoning-mandatory fallback failure -> error (terminal)")
 
+    async def test_j_timeout_escalates_1x_2x_4x_then_terminal():
+        handler = _make_handler()
+        _set_env("10")
+        try:
+            outcomes, recorded = await _run_scripted(
+                handler,
+                "src-j",
+                [1, 2, 3],
+                [_timeout_error(), _timeout_error(), _timeout_error()],
+            )
+        finally:
+            _set_env(None)
+
+        assert [o["status"] for o in outcomes] == [
+            "not_ready",
+            "not_ready",
+            "error",
+        ], outcomes
+        assert recorded == [10.0, 20.0, 40.0], recorded
+        assert "timed out" in (outcomes[0].get("reason") or "").lower(), outcomes[0]
+        assert "40s" in (outcomes[2].get("reason") or ""), outcomes[2]
+        print("PASS (j) timeout escalates 1x -> 2x -> 4x, terminal at 4x")
+
+    async def test_k_non_timeout_failure_does_not_bump_timeout():
+        handler = _make_handler()
+        _set_env("10")
+        script = [
+            _timeout_error(),
+            graphrag_handler.StructuredLLMError(
+                "output length limit exceeded", "not json at all"
+            ),
+            graphrag_handler.StructuredLLMError("transient client failure", ""),
+            _timeout_error(),
+            _timeout_error(),
+        ]
+        try:
+            outcomes, recorded = await _run_scripted(
+                handler, "src-k", [1, 1, 1, 2, 3], script
+            )
+        finally:
+            _set_env(None)
+
+        assert [o["status"] for o in outcomes] == [
+            "not_ready",
+            "not_ready",
+            "not_ready",
+            "not_ready",
+            "error",
+        ], outcomes
+        assert recorded == [10.0, 20.0, 20.0, 20.0, 40.0], recorded
+        print("PASS (k) non-timeout failures keep the current timeout")
+
+    async def test_l_success_resets_timeout_escalation():
+        handler = _make_handler()
+        _set_env("10")
+        try:
+            outcomes, recorded = await _run_scripted(
+                handler,
+                "src-l",
+                [1, 2, 3],
+                [_timeout_error(), "success", _timeout_error()],
+            )
+        finally:
+            _set_env(None)
+
+        assert outcomes[0]["status"] == "not_ready", outcomes[0]
+        assert outcomes[1]["status"] == "done", outcomes[1]
+        assert outcomes[2]["status"] == "not_ready", outcomes[2]
+        assert recorded == [10.0, 20.0, 10.0], recorded
+        print("PASS (l) terminal success clears the per-source timeout state")
+
+    async def test_m_timeout_state_is_isolated_per_source():
+        handler = _make_handler()
+        _set_env("10")
+        try:
+            first_a, recorded_a1 = await _run_scripted(
+                handler, "src-m-a", [1], [_timeout_error()]
+            )
+            first_b, recorded_b = await _run_scripted(
+                handler, "src-m-b", [1], [_timeout_error()]
+            )
+            second_a, recorded_a2 = await _run_scripted(
+                handler, "src-m-a", [2], [_timeout_error()]
+            )
+        finally:
+            _set_env(None)
+
+        assert first_a[0]["status"] == "not_ready", first_a
+        assert first_b[0]["status"] == "not_ready", first_b
+        assert second_a[0]["status"] == "not_ready", second_a
+        assert recorded_a1 == [10.0], recorded_a1
+        assert recorded_b == [10.0], recorded_b
+        assert recorded_a2 == [20.0], recorded_a2
+        print("PASS (m) timeout escalation is isolated per source")
+
+    def test_n_phase_budget_allows_full_escalation():
+        base = graphrag_handler.LLM_CALL_TIMEOUT_DEFAULT_SECONDS
+        budget = phases.GraphConceptPhase.not_ready_budget_seconds
+        assert budget >= 7 * base + 10, (budget, base)
+        assert budget > 300, budget
+        assert getattr(
+            phases.GraphSpacyPhase, "not_ready_budget_seconds", None
+        ) != budget
+        print("PASS (n) concept phase budget fits 1x + 2x + 4x + retry sleeps")
+
     async def _main():
         await test_a_never_returning_llm_is_not_ready()
         await test_b_budget_exhausted_is_error_naming_timeout()
@@ -587,10 +819,15 @@ if __name__ == "__main__":
         await test_g_reasoning_override_only_for_openrouter()
         await test_h_reasoning_mandatory_falls_back_to_low_effort()
         await test_i_reasoning_mandatory_fallback_failure_is_error()
+        await test_j_timeout_escalates_1x_2x_4x_then_terminal()
+        await test_k_non_timeout_failure_does_not_bump_timeout()
+        await test_l_success_resets_timeout_escalation()
+        await test_m_timeout_state_is_isolated_per_source()
+        test_n_phase_budget_allows_full_escalation()
 
     try:
         asyncio.run(_main())
     except AssertionError as exc:
         print(f"FAIL {exc}")
         sys.exit(1)
-    print("OK LLM call deadline (nine tests)")
+    print("OK LLM call deadline (fourteen tests)")

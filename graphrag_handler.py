@@ -61,6 +61,11 @@ _last_graphrag_config: Dict[str, Dict[str, Any]] = {}
 #: forever and the not-ready budget never gets a chance to run.
 LLM_CALL_TIMEOUT_DEFAULT_SECONDS = 180.0
 
+#: Largest per-source timeout multiplier after timeout escalation: a timeout
+#: doubles the next attempt's deadline until this cap, then the timeout is
+#: terminal.
+LLM_CALL_TIMEOUT_MAX_MULTIPLIER = 4
+
 #: TTL of the tenant-wide diagnostic context cache (seconds). A generation
 #: change invalidates it immediately; the TTL bounds staleness of the rest.
 DIAGNOSE_CONTEXT_TTL_SECONDS = 60.0
@@ -77,6 +82,10 @@ def llm_call_timeout_seconds() -> float:
     ``CAT_INGESTION_LLM_CALL_TIMEOUT_SECONDS`` overrides the 180 s default.
     Invalid (non-numeric, non-finite or non-positive) values fall back to the
     default, the same validation the plugin's other budgets apply.
+
+    This is the BASE deadline: after a timeout the per-source attempt deadline
+    escalates 1x -> 2x -> 4x (capped at 4x), and non-timeout failures keep the
+    current multiplier.
     """
     raw = os.environ.get("CAT_INGESTION_LLM_CALL_TIMEOUT_SECONDS")
     if raw is None:
@@ -469,6 +478,10 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         # transition is tracked here. Reset when the extraction succeeds (or
         # terminally fails) so a later re-ingestion starts a fresh budget.
         self._concept_attempts: Dict[str, int] = {}
+        # Per-source CALL-TIMEOUT multiplier (process-local, starts at 1, doubles
+        # up to 4 after a timeout). Non-timeout failures leave it untouched; a
+        # terminal outcome (done or error) clears it.
+        self._concept_timeout_factors: Dict[str, int] = {}
         self._concept_relations_prompt = concept_relations_prompt
         self._concept_definitions = parse_definitions(concept_definitions or DEFAULT_CONCEPT_DEFINITIONS)
         self._relation_definitions = parse_definitions(relation_definitions or DEFAULT_RELATION_DEFINITIONS)
@@ -5849,6 +5862,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 "[GraphRAG] No usable LLM configured for graph concept "
                 f"extraction of '{source}'"
             )
+            self._clear_concept_timeout(provenance)
             return {
                 "status": "error",
                 "reason": "no LLM configured for graph concept extraction",
@@ -5883,6 +5897,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                     f"[GraphRAG] No usable text in {len(stored_points)} point(s) "
                     f"for '{source}' (all image/card/binary)"
                 )
+                self._clear_concept_timeout(provenance)
                 return {
                     "status": "done",
                     "warnings": [
@@ -5898,13 +5913,16 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 }
             # No input text is not an LLM failure: there is simply nothing to
             # extract. A phase over empty input truthfully produced no product.
+            self._clear_concept_timeout(provenance)
             return {"status": "done", "processed": 0}
 
         if len(combined) > max_chars:
             combined = combined[:max_chars] + " [truncated]"
 
         attempt = self._next_concept_attempt(provenance)
-        outcome = await self._llm_extract_relations(combined, llm=llm, attempt=attempt)
+        outcome = await self._llm_extract_relations(
+            combined, llm=llm, attempt=attempt, source=provenance
+        )
         status = outcome.get("status")
         if status != "done":
             log.warning(
@@ -5913,6 +5931,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             )
             if status == "error":
                 self._clear_concept_attempt(provenance)
+                self._clear_concept_timeout(provenance)
             return outcome
 
         relations = {
@@ -5928,6 +5947,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         # ``_llm_extract_relations``.
         if not relations["concepts"] and not relations["relations"]:
             self._clear_concept_attempt(provenance)
+            self._clear_concept_timeout(provenance)
             log.warning(
                 f"[GraphRAG] LLM extraction found no concepts or relations in "
                 f"{len(combined)} chars for '{source}'"
@@ -5962,6 +5982,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             concept_gen=gen or await self._concept_fingerprint(),
         )
         self._clear_concept_attempt(provenance)
+        self._clear_concept_timeout(provenance)
         log.info(
             f"[GraphRAG] Stored {len(relations.get('relations', []))} concept relations for '{source}'"
         )
@@ -5982,8 +6003,69 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         """Forget the per-source attempt counter after a terminal outcome."""
         self._concept_attempts.pop(source, None)
 
+    @staticmethod
+    def _concept_timeout_key(source: str | None) -> str:
+        return source if source is not None else ""
+
+    def _concept_timeout_seconds(self, source: str | None) -> float:
+        """The current call deadline for ``source``: base * its multiplier."""
+        factor = self._concept_timeout_factors.get(
+            self._concept_timeout_key(source), 1
+        )
+        return llm_call_timeout_seconds() * factor
+
+    def _escalate_concept_timeout(self, source: str | None) -> bool:
+        """Double the source's next-call timeout up to 4x.
+
+        Returns ``False`` when the source is already at the 4x cap (so the
+        timeout that just happened is terminal), ``True`` when the multiplier
+        was raised for the next retry.
+        """
+        key = self._concept_timeout_key(source)
+        factor = self._concept_timeout_factors.get(key, 1)
+        if factor >= LLM_CALL_TIMEOUT_MAX_MULTIPLIER:
+            return False
+        self._concept_timeout_factors[key] = min(
+            factor * 2, LLM_CALL_TIMEOUT_MAX_MULTIPLIER
+        )
+        return True
+
+    def _clear_concept_timeout(self, source: str | None) -> None:
+        """Forget the per-source timeout multiplier after a terminal outcome."""
+        self._concept_timeout_factors.pop(self._concept_timeout_key(source), None)
+
     async def _llm_extract_relations(
-        self, text: str, stray_cat=None, llm=None, attempt: int = 1
+        self,
+        text: str,
+        stray_cat=None,
+        llm=None,
+        attempt: int = 1,
+        source: str | None = None,
+    ) -> Dict[str, Any]:
+        """Extract concepts/relations and clear timeout state on terminal outcomes.
+
+        ``source`` keys the per-source timeout escalation; a ``not_ready``
+        (timeout or transient) keeps the multiplier, while ``done`` or
+        ``error`` clears it.
+        """
+        outcome = await self._llm_extract_relations_impl(
+            text,
+            stray_cat=stray_cat,
+            llm=llm,
+            attempt=attempt,
+            source=source,
+        )
+        if outcome.get("status") != "not_ready":
+            self._clear_concept_timeout(source)
+        return outcome
+
+    async def _llm_extract_relations_impl(
+        self,
+        text: str,
+        stray_cat=None,
+        llm=None,
+        attempt: int = 1,
+        source: str | None = None,
     ) -> Dict[str, Any]:
         """Extract ``{"concepts","relations"}`` or report a truthful phase state.
 
@@ -5998,11 +6080,13 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
           client failed before producing output: timeout / 429 / 5xx / dropped
           connection) or any other exception escaping the client ->
           ``not_ready``;
-        - wall-clock/client timeout -> ``not_ready`` on the FIRST attempt
-          (retried inside the phase's budget), then ``error`` naming the
-          timeout. The await itself is bounded by
-          ``CAT_INGESTION_LLM_CALL_TIMEOUT_SECONDS`` (default 180 s), so a
-          stalled streaming socket can never keep the phase ``processing``;
+        - wall-clock/client timeout -> after each timeout the per-source call
+          deadline doubles (1x -> 2x -> 4x, capped at 4x) and the outcome is
+          ``not_ready`` so the phase retries within its budget; a timeout at the
+          4x cap is ``error`` naming the timeout used and the attempt count. The
+          await is bounded by ``CAT_INGESTION_LLM_CALL_TIMEOUT_SECONDS`` times
+          the source's multiplier (base default 180 s), so a stalled streaming
+          socket can never keep the phase ``processing``;
         - a VALID structured result that is empty on non-empty text -> the
           caller turns it into ``done`` + an ``empty-extraction`` warning (the
           content has no concepts/relations; the call succeeded);
@@ -6054,7 +6138,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         # model (todo 2) whitelist-enforces concept/relation types at
         # validation time.
         output_model = self._build_llm_output_model()
-        call_timeout = llm_call_timeout_seconds()
+        call_timeout = self._concept_timeout_seconds(source)
         try:
             # Wall-clock deadline: streaming responses have no overall
             # deadline, so the await itself must be bounded or a stalled
@@ -6202,28 +6286,30 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             return {"status": "done", "concepts": concepts, "relations": relations}
         except Exception as e:  # noqa: BLE001 - client failure or timeout
             if _is_timeout_error(e):
-                # Transient on the first attempt (the phase's own not-ready
-                # budget then governs retries); a repeat timeout in the same
-                # handler is terminal and names the timeout so the phase can
-                # never stay ``processing`` forever.
+                # Adaptive timeout escalation: a timeout doubles the NEXT
+                # attempt's call deadline (1x -> 2x -> 4x) and stays transient;
+                # a timeout while already at the 4x cap is terminal and names
+                # the timeout used so the phase cannot stay processing forever.
                 log.warning(
                     f"[GraphRAG] LLM extraction timed out after "
-                    f"{call_timeout:.0f}s (attempt {attempt}): "
+                    f"{call_timeout:g}s (attempt {attempt}): "
                     f"{type(e).__name__}: {e}"
                 )
-                if attempt <= 1:
+                if self._escalate_concept_timeout(source):
+                    next_timeout = self._concept_timeout_seconds(source)
                     return {
                         "status": "not_ready",
                         "reason": (
-                            f"LLM extraction timed out after {call_timeout:.0f}s "
-                            f"(attempt {attempt}); retrying"
+                            f"LLM extraction timed out after {call_timeout:g}s "
+                            f"(attempt {attempt}); retrying with "
+                            f"{next_timeout:g}s"
                         ),
                         "retry_after": 5,
                     }
                 return {
                     "status": "error",
                     "reason": (
-                        f"LLM extraction timed out after {call_timeout:.0f}s "
+                        f"LLM extraction timed out after {call_timeout:g}s "
                         f"after {attempt} attempt(s)"
                     ),
                 }
