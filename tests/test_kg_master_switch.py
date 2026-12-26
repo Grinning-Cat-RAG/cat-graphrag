@@ -454,10 +454,10 @@ def _stored_points():
 
 def _run_llm_phase(handler, cat=None):
     """Run the LLM phase body over two stored points of ``file.pdf``."""
-    async def _points(collection_name, source, chat_id=None):
+    async def _points(collection_name, source, chat_id=None, max_chars=12000):
         return _stored_points()
 
-    handler.get_source_points = _points
+    handler.select_source_text_prefix = _points
     return asyncio.run(handler.run_llm_extraction_phase("file.pdf", "declarative", None, cat))
 
 

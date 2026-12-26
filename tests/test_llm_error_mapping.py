@@ -392,6 +392,14 @@ if __name__ == "__main__":
     def _meta_point(pid, text, **metadata):
         return _Point(pid, text, metadata)
 
+    def _iter_points(points):
+        """A paged ``iter_source_points`` stand-in yielding ``points`` as one page."""
+        async def iter_source_points(self, collection_name, source, chat_id=None, with_vectors=True, page_size=None):
+            if points:
+                yield list(points)
+
+        return iter_source_points
+
     _BINARY_SEGMENT = "%PDF-1.5\n\x00\x01\x02 binary catalogue-card bytes \ufffd\ufffd"
 
     class _Result:
@@ -612,8 +620,8 @@ if __name__ == "__main__":
 
         with patch.object(
                  type(disabled),
-                 "get_source_points",
-                 new=AsyncMock(return_value=_points()),
+                 "iter_source_points",
+                 new=_iter_points(_points()),
              ), \
              patch.object(
                  type(disabled),
@@ -860,8 +868,8 @@ if __name__ == "__main__":
 
         with patch.object(
             type(handler),
-            "get_source_points",
-            new=AsyncMock(return_value=[card, prose]),
+            "iter_source_points",
+            new=_iter_points([card, prose]),
         ), patch.object(
             type(handler),
             "purge_source_graph_artifacts",
@@ -906,8 +914,8 @@ if __name__ == "__main__":
 
         with patch.object(
             type(handler),
-            "get_source_points",
-            new=AsyncMock(return_value=points),
+            "iter_source_points",
+            new=_iter_points(points),
         ), patch.object(
             type(handler),
             "purge_source_graph_artifacts",

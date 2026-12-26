@@ -142,6 +142,9 @@ _PAGE_SIZE = 1000
 #: Chunks extracted concurrently in one sub-batch of the spaCy phase (bounded memory and CPU burst).
 _EXTRACTION_BATCH_SIZE = 32
 
+#: Concept/relation items written per Neo4j transaction by ``_store_concept_relations``.
+CONCEPT_WRITE_BATCH_SIZE = 200
+
 
 def _point_batch_size() -> int:
     """The core's configured point batch size (``CAT_INGESTION_POINT_BATCH_SIZE``, default 256)."""
@@ -1877,6 +1880,97 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 return
             offset = next_offset
 
+    async def select_source_text_prefix(
+        self,
+        collection_name: str,
+        source: str,
+        chat_id: Optional[str] = None,
+        max_chars: int = 12000,
+    ) -> List[PointStruct]:
+        """The ordered prefix of a source's stored points that feeds the LLM concept extraction.
+
+        Two-pass paged selector (no vectors, no all-source content in RAM):
+
+        1. pass 1 pages ``iter_source_points(..., with_vectors=False)`` and applies the exact
+           content+metadata filters of ``_select_extraction_text_points`` per point, keeping only
+           ``(order_key, arrival_index, point_id, content_len)`` for each eligible point (the page
+           content is released with the page); it sorts with the same ordering (``start_index``
+           else ``chunk_index``, unpositioned after positioned, arrival tie-break) and selects the
+           ordered ids until the accumulated content length exceeds ``max_chars`` (the crossing
+           chunk is included, then selection stops — the same cutoff as the previous all-at-once
+           loop);
+        2. pass 2 pages the source again and collects ``page_content`` + metadata only for the
+           selected ids, stopping once all were found.
+
+        Returns lightweight ``PointStruct``s (``vector=[]``, payload ``{id, page_content,
+        metadata}``) in the selected order.
+        """
+        entries: List[Tuple[Tuple[bool, Any], int, Any, int]] = []
+        arrival = 0
+        async for page in self.iter_source_points(
+            collection_name, source, chat_id, with_vectors=False
+        ):
+            for point in page:
+                content, metadata = self._point_content_and_metadata(point)
+                if self._is_extraction_text_point(content, metadata):
+                    position = metadata.get("start_index")
+                    if position is None:
+                        position = metadata.get("chunk_index")
+                    order_key = (position is None, position if position is not None else 0)
+                    entries.append(
+                        (order_key, arrival, getattr(point, "id", None), len(content))
+                    )
+                arrival += 1
+            del page
+
+        entries.sort(key=lambda item: (item[0], item[1]))
+        selected: List[Tuple[Any, int]] = []
+        total_len = 0
+        for _order_key, arrival_index, point_id, content_len in entries:
+            selected.append((point_id, arrival_index))
+            total_len += content_len
+            if total_len > max_chars:
+                break
+
+        if not selected:
+            return []
+
+        # Pass 2: collect content + metadata only for the selected ids.
+        remaining = {
+            (str(point_id) if point_id is not None else ("arrival", arrival_index)): index
+            for index, (point_id, arrival_index) in enumerate(selected)
+        }
+        collected: List[Optional[Tuple[Any, str, Dict[str, Any]]]] = [None] * len(selected)
+        arrival = 0
+        pages = self.iter_source_points(collection_name, source, chat_id, with_vectors=False)
+        try:
+            async for page in pages:
+                for point in page:
+                    point_id = getattr(point, "id", None)
+                    key = str(point_id) if point_id is not None else ("arrival", arrival)
+                    arrival += 1
+                    index = remaining.pop(key, None)
+                    if index is None:
+                        continue
+                    content, metadata = self._point_content_and_metadata(point)
+                    collected[index] = (point_id, content, metadata)
+                del page
+                if not remaining:
+                    break
+        finally:
+            await pages.aclose()
+
+        return [
+            PointStruct(
+                id=point_id,
+                payload={"id": point_id, "page_content": content, "metadata": metadata},
+                vector=[],
+            )
+            for item in collected
+            if item is not None
+            for point_id, content, metadata in (item,)
+        ]
+
     @staticmethod
     def _task_point_id(task: asyncio.Task) -> Optional[str]:
         """The point id a tracked task belongs to (extraction or similarity), or None for an unnamed task."""
@@ -2025,9 +2119,21 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         empty response: the core retries it within the phase budget), ``error`` for a permanent one (no LLM,
         repeated empty/unparsable output, partial extraction) and when the source has no stored point.
         """
-        points = await self.get_source_points(collection_name, source, chat_id)
+        points = await self.select_source_text_prefix(collection_name, source, chat_id)
+        stored_count: Optional[int] = None
         if not points:
-            return {"status": "error", "reason": f"no stored points for source '{source}'"}
+            # No usable text: a bounded metadata-only pass counts the source's stored points so the
+            # all-binary/card case keeps the same ``empty-extraction`` warning with the real count,
+            # while a source with no stored point stays the same error.
+            count = 0
+            async for page in self.iter_source_points(
+                collection_name, source, chat_id, with_vectors=False, page_size=_point_batch_size()
+            ):
+                count += len(page)
+                del page
+            if count == 0:
+                return {"status": "error", "reason": f"no stored points for source '{source}'"}
+            stored_count = count
         # The phase replaces its own product: purge the concepts/relations it wrote before (the spaCy graph is
         # untouched), also when the toggle is off, so disabling the concepts removes them.
         from .phases import GRAPH_LLM_PHASE
@@ -2036,7 +2142,9 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         if not self._enable_concept_relations:
             return {"status": "skipped", "reason": "concept-relations extraction disabled"}
 
-        outcome = await self._extract_concept_relations(source, points, stray_cat=cat)
+        outcome = await self._extract_concept_relations(
+            source, points, stray_cat=cat, stored_count=stored_count
+        )
         return outcome if isinstance(outcome, dict) else {"status": "done"}
 
     # ========== CONTENT REUSE (phases.py copy) ==========
@@ -5994,6 +6102,30 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         return content, metadata
 
     @classmethod
+    def _is_extraction_text_point(cls, content: str, metadata: Dict[str, Any]) -> bool:
+        """Whether a point's content+metadata is usable concept-extraction input.
+
+        The exact content-first filter of ``_select_extraction_text_points``: blank,
+        image, binary-looking, catalogue-card-header and punctuation-only content
+        are dropped; the card FLAGS never veto readable prose.
+        """
+        if not content.strip():
+            return False
+        if (
+            metadata.get("image") is True
+            or metadata.get("image_file")
+            or metadata.get("image_mime_type")
+        ):
+            return False
+        if cls._looks_binary_content(content):
+            return False
+        if cls._looks_like_catalogue_card_content(content):
+            return False
+        if not any(ch.isalnum() for ch in content):
+            return False
+        return True
+
+    @classmethod
     def _select_extraction_text_points(
         cls, points: List[Any]
     ) -> List[Any]:
@@ -6025,19 +6157,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         selected: List[Tuple[bool, Any, int, Any]] = []
         for arrival, point in enumerate(points):
             content, metadata = cls._point_content_and_metadata(point)
-            if not content.strip():
-                continue
-            if (
-                metadata.get("image") is True
-                or metadata.get("image_file")
-                or metadata.get("image_mime_type")
-            ):
-                continue
-            if cls._looks_binary_content(content):
-                continue
-            if cls._looks_like_catalogue_card_content(content):
-                continue
-            if not any(ch.isalnum() for ch in content):
+            if not cls._is_extraction_text_point(content, metadata):
                 continue
             position = metadata.get("start_index")
             if position is None:
@@ -6055,8 +6175,14 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         stray_cat=None,
         gen: str | None = None,
         llm=None,
+        stored_count: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Run LLM concept/relation extraction for one source.
+
+        ``stored_points`` is the selector output (the ordered prefix of the source's usable
+        text points); ``stored_count`` is the source's real stored point count when the selector
+        returned nothing (all-binary/card source), so the empty-extraction warning keeps the real
+        count. Defaults to ``len(stored_points)``.
 
         Returns a ``PhaseResult``-compatible dict: ``{"status": "done"}`` with
         the extracted product on success, ``{"status": "not_ready"}`` for a
@@ -6067,6 +6193,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         no concepts/relations) and ``processed=0``; a phase that produced
         nothing because the LLM could NOT run stays ``not_ready`` / ``error``.
         """
+        count = stored_count if stored_count is not None else len(stored_points)
         # the points are ONE source's (scoped by its chat): its provenance key, also for the retry counter
         chat_ids = {((getattr(p, "payload", None) or {}).get("metadata") or {}).get("chat_id") for p in stored_points}
         provenance = provenance_key(source, next(iter(chat_ids)) if len(chat_ids) == 1 else None)
@@ -6116,9 +6243,9 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             # store did return points but ALL of them were card/binary, that is
             # a completed extraction with the ``empty-extraction`` warning
             # (genuinely unreadable input), not a retryable failure.
-            if stored_points:
+            if count:
                 log.warning(
-                    f"[GraphRAG] No usable text in {len(stored_points)} point(s) "
+                    f"[GraphRAG] No usable text in {count} point(s) "
                     f"for '{source}' (all image/card/binary)"
                 )
                 self._clear_concept_timeout(provenance)
@@ -6128,7 +6255,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                         {
                             "code": "empty-extraction",
                             "message": (
-                                f"no usable text in {len(stored_points)} "
+                                f"no usable text in {count} "
                                 f"point(s) for '{source}'"
                             ),
                         }
@@ -7233,6 +7360,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             # Concepts first: identity-first endpoint resolution so a concept
             # whose normalized name matches an existing Entity node (e.g. a
             # spaCy NER node) resolves to THAT node — never duplicates it.
+            concept_writers = []
             for c in concepts:
                 ctext = c.get("text")
                 if not ctext:
@@ -7263,11 +7391,23 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                         metadata=metadata,
                     )
 
+                concept_writers.append((c_name, _write_concept))
+
+            # One transaction per batch of at most CONCEPT_WRITE_BATCH_SIZE
+            # concepts (the per-item statements and metadata merge are unchanged).
+            for start in range(0, len(concept_writers), CONCEPT_WRITE_BATCH_SIZE):
+                batch = concept_writers[start:start + CONCEPT_WRITE_BATCH_SIZE]
+
+                async def _write_concepts(tx, batch=batch):
+                    for _c_name, writer in batch:
+                        await writer(tx)
+
                 await with_transient_retry(
-                    lambda: session.execute_write(_write_concept),
-                    operation=f"store concept '{c_name}' for tenant {tenant_id}",
+                    lambda fn=_write_concepts: session.execute_write(fn),
+                    operation=f"store {len(batch)} concept(s) for tenant {tenant_id}",
                 )
 
+            relation_writers = []
             for rel in rels:
                 try:
                     # Resolve the origin/destination node text + type from the
@@ -7306,7 +7446,17 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                         object_name, o_enum, tenant_id
                     )
 
-                    async def _write_relation(tx, subject_id=subject_id, object_id=object_id):
+                    async def _write_relation(
+                        tx,
+                        subject_id=subject_id,
+                        object_id=object_id,
+                        subject_name=subject_name,
+                        s_type=s_type,
+                        object_name=object_name,
+                        o_type=o_type,
+                        rel_type=rel_type,
+                        rel_text=rel_text,
+                    ):
                         md_result = await tx.run(
                             "OPTIONAL MATCH (s:Entity {id: $sid, tenant_id: $tenant_id}) "
                             "OPTIONAL MATCH (t:Entity {id: $tid, tenant_id: $tenant_id}) "
@@ -7410,19 +7560,20 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                             source_files=source_files,
                         )
 
-                    await with_transient_retry(
-                        lambda: session.execute_write(_write_relation),
-                        operation="store concept relations",
-                    )
-
-                    # PROVENANCE edges from every producing document to both
-                    # concept entities (concepts carry no MENTIONS edges, so
-                    # the provenance is what makes them deletable). Resolves by
-                    # the RESOLVED endpoint id, not the raw name, so the
-                    # deletion cascade always lands on the surviving node.
-                    if document_ids:
-                        await with_transient_retry(
-                            lambda: session.run(
+                    async def _write_relation_with_provenance(
+                        tx,
+                        _write_relation=_write_relation,
+                        subject_id=subject_id,
+                        object_id=object_id,
+                    ):
+                        await _write_relation(tx)
+                        # PROVENANCE edges from every producing document to both
+                        # concept entities (concepts carry no MENTIONS edges, so
+                        # the provenance is what makes them deletable). Resolves by
+                        # the RESOLVED endpoint id, not the raw name, so the
+                        # deletion cascade always lands on the surviving node.
+                        if document_ids:
+                            await tx.run(
                                 """
                             UNWIND $doc_ids AS did
                             MATCH (d:Document {id: did, tenant_id: $tenant_id})
@@ -7435,15 +7586,37 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                                 tenant_id=tenant_id,
                                 subject_id=subject_id,
                                 object_id=object_id,
-                            ),
-                            operation="store concept relations",
-                        )
+                            )
+
+                    relation_writers.append((rel, _write_relation_with_provenance))
                 except Exception as e:
                     log.warning(
                         f"[GraphRAG] Failed to store relation "
                         f"'{rel.get('origin')} -[{rel.get('type')}]-> {rel.get('destination')}': {e}"
                     )
                     raise
+
+            # One transaction per batch of at most CONCEPT_WRITE_BATCH_SIZE
+            # relations (the counter resets after the concepts); the per-item
+            # relation + provenance statements and metadata merge are unchanged.
+            for start in range(0, len(relation_writers), CONCEPT_WRITE_BATCH_SIZE):
+                batch = relation_writers[start:start + CONCEPT_WRITE_BATCH_SIZE]
+
+                async def _write_relations(tx, batch=batch):
+                    for rel, writer in batch:
+                        try:
+                            await writer(tx)
+                        except Exception as e:
+                            log.warning(
+                                f"[GraphRAG] Failed to store relation "
+                                f"'{rel.get('origin')} -[{rel.get('type')}]-> {rel.get('destination')}': {e}"
+                            )
+                            raise
+
+                await with_transient_retry(
+                    lambda fn=_write_relations: session.execute_write(fn),
+                    operation="store concept relations",
+                )
 
 
 DEFAULT_CONCEPT_DEFINITIONS = """## Concept types (assign each extracted concept exactly one type)
