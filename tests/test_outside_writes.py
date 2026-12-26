@@ -83,14 +83,14 @@ if __name__ == "__main__":
     def tasks_of(handler):
         return {key: list(tasks) for key, tasks in handler._pending_source_tasks.items() if tasks}
 
-    async def test_a_write_of_the_ingestion_keeps_its_tasks():
-        """The core's embedding phase writes while the row is processing on the embedding: the spaCy phase joins
-        the extraction tasks started by the write (unchanged)."""
+    async def test_a_write_of_the_ingestion_starts_no_tasks():
+        """The core's embedding phase writes while the row is processing on the embedding: the spaCy phase owns the
+        extraction and the similarity edges, so the write starts no per-point task and schedules no outside work."""
         w = await new_world()
         await crud_ingestions.create_status(w.agent, None, "a.pdf", type_="file")
         await crud_ingestions.update_status(w.agent, None, "a.pdf", status="processing", phase="embedding")
         await w.handler.add_points_to_tenant(gf.DECLARATIVE, points("a.pdf", ["Alice met Bob"]))
-        assert ("a.pdf", None) in tasks_of(w.handler), "the ingestion lost its extraction tasks"
+        assert ("a.pdf", None) not in tasks_of(w.handler), "the ingestion route started per-point tasks"
         assert not jobs_mod.JOBS
         await gf.destroy_agent(w.agent)
 

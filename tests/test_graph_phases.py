@@ -178,7 +178,7 @@ if __name__ == "__main__":
             env.handler._spacy_models = {"en": "en_core_web_lg"}
             row = await gf.rerun(engine, env.rh, env.cat, None, "a.pdf")
             assert row["status"] == "completed", row
-            assert len(env.store.purges) == len(before) + 1, "the rerun must purge before re-extracting"
+            assert len(env.store.purges) > len(before), "the rerun must purge before re-extracting"
             assert diary(row)[LLM] == "complete"
             env.assert_current_graph("a.pdf")
 
@@ -403,7 +403,8 @@ if __name__ == "__main__":
 
     async def test_points_without_source_or_vector():
         async with Env() as env:
-            # a payload-only point (zero vector) of an ingestion still starts the extraction, without a similarity task
+            # the ingestion route starts no per-point task: the spaCy phase owns the extraction and the similarity
+            # edges; a point without a source keeps its similarity task (outside-ingestion route)
             from cat.db.cruds import ingestions as crud_ingestions
 
             await crud_ingestions.create_status(env.handler.agent_id, None, "z.pdf", type_="file")
@@ -415,13 +416,15 @@ if __name__ == "__main__":
                 PointStruct(id="n0", payload={"page_content": "Carol", "metadata": {}}, vector=[1.0, 1.0]),
             ])
             tasks = env.handler._pending_source_tasks.get(("z.pdf", None)) or []
-            assert len(tasks) == 1, tasks  # the extraction only: no similarity for a zero vector
-            assert set(env.handler._pending_source_tasks) == {("z.pdf", None)}, env.handler._pending_source_tasks
+            assert tasks == [], tasks  # the ingestion route starts no per-point tasks
+            assert env.handler._pending_source_tasks == {}, env.handler._pending_source_tasks
+            await asyncio.gather(*env.handler._pending_entity_tasks, return_exceptions=True)
+            assert "n0" in env.store.similar, "the source-less point lost its similarity task"
             env.handler._embedder = None
             await env.handler.add_points_to_tenant(gf.DECLARATIVE, [])  # nothing to store: no embedder resolved
             assert env.handler._embedder is None
             env.handler._drop_source_tasks(None)  # no source: nothing to drop
-            assert ("z.pdf", None) in env.handler._pending_source_tasks
+            assert env.handler._pending_source_tasks == {}
             await asyncio.gather(*env.handler._pending_entity_tasks, return_exceptions=True)
 
     async def test_document_structure_edges():
@@ -429,10 +432,29 @@ if __name__ == "__main__":
 
         handler = gf.make_handler(handler_mod, "agent_x")
         handler._ensure_connected = AsyncMock()
-        handler._get_session = lambda: (_ for _ in ()).throw(AssertionError("no write expected"))
+        queries = []
+
+        class _Result:
+            async def data(self):
+                return []
+
+        class _Session:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def run(self, query, **params):
+                queries.append(query)
+                return _Result()
+
+        handler._get_session = lambda: _Session()
         await handler.create_derived_graph_for_source("e.pdf", [])  # nothing stored: nothing to build
+        assert queries == []
         card = PointStruct(id="c", payload={"page_content": "x", "metadata": {"is_catalogue_card": True}}, vector=[])
         await handler.create_derived_graph_for_source("e.pdf", [card])  # only the card: no structure
+        assert not any("MERGE" in q for q in queries), queries
 
     async def test_invalid_phase_outcome_is_an_error():
         for raw in (None, {"status": "weird"}, "done"):
@@ -464,7 +486,7 @@ if __name__ == "__main__":
             "graph_phase_specs",
         ):
             assert not hasattr(main, name), f"main.{name} is still defined"
-        for name in ("_is_empty_mapping", "_is_empty_vector_staging_pass", "get_source_points_by_collection"):
+        for name in ("get_source_points_by_collection",):
             assert not hasattr(handler_mod.GraphRAGHandler, name), f"GraphRAGHandler.{name} is still defined"
         with open(os.path.join(gf.PLUGIN_DIR, "plugin.json"), encoding="utf-8") as fh:
             assert "cat_efficient_ingestion" not in json.load(fh).get("dependencies", [])

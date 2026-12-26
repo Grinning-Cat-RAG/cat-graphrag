@@ -159,6 +159,12 @@ if __name__ == "__main__":
         rabbit.diagnosis = diagnosis_mod
         sys.modules["cat.rabbit_hole.diagnosis"] = diagnosis_mod
 
+        batching_mod = types.ModuleType("cat.rabbit_hole.batching")
+        batching_mod.point_batch_size = lambda: 256
+        batching_mod.embed_batch_size = lambda: 64
+        rabbit.batching = batching_mod
+        sys.modules["cat.rabbit_hole.batching"] = batching_mod
+
         rabbit.phases = phases_mod
         sys.modules["cat.rabbit_hole.phases"] = phases_mod
         return phases_mod
@@ -762,14 +768,17 @@ if __name__ == "__main__":
         handler = _make_handler()
         point = _Point("doc1", "Formula-only content with no named entities.")
 
+        async def iter_source_points(self, collection_name, source, chat_id=None, with_vectors=True, page_size=None):
+            yield [point]
+
         with patch.object(
             type(handler),
             "purge_source_graph_artifacts",
             new=AsyncMock(return_value=1),
         ), patch.object(
             type(handler),
-            "get_source_points",
-            new=AsyncMock(return_value=[point]),
+            "iter_source_points",
+            new=iter_source_points,
         ), patch.object(
             type(handler),
             "_create_similarity_relationships",
@@ -799,14 +808,18 @@ if __name__ == "__main__":
         the source for the whole not-ready budget). Nothing is purged."""
         handler = _make_handler()
 
+        async def iter_source_points(self, collection_name, source, chat_id=None, with_vectors=True, page_size=None):
+            for _ in ():
+                yield _
+
         with patch.object(
             type(handler),
             "purge_source_graph_artifacts",
             new=AsyncMock(return_value=0),
         ) as purge, patch.object(
             type(handler),
-            "get_source_points",
-            new=AsyncMock(return_value=[]),
+            "iter_source_points",
+            new=iter_source_points,
         ):
             outcome = await handler.run_spacy_extraction_phase("src-empty", "declarative")
 

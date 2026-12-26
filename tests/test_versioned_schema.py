@@ -173,6 +173,15 @@ def _install_cat_stub():
 
     install_ingestion_registry_stub()  # the core's state registry: the writes are the ingestion's
 
+    rabbit = types.ModuleType("cat.rabbit_hole")
+    rabbit.__path__ = []
+    sys.modules["cat.rabbit_hole"] = rabbit
+    batching = types.ModuleType("cat.rabbit_hole.batching")
+    batching.point_batch_size = lambda: 256
+    batching.embed_batch_size = lambda: 64
+    rabbit.batching = batching
+    sys.modules["cat.rabbit_hole.batching"] = batching
+
 
 def _install_neo4j_stub():
     neo4j_mod = types.ModuleType("neo4j")
@@ -403,6 +412,14 @@ class _FakeSession:
             return _FakeResult([])
 
         # ── Conditional embedding write (add_point_to_tenant) ─────────────
+        if "UNWIND $rows AS row" in q and "SET d." in q and "row.embedding" in q:
+            prop = re.search(r"SET d\.(\w+) = row\.embedding", q).group(1)
+            for row in params["rows"]:
+                doc = self.graph.docs.get(row["id"])
+                if doc is not None and (tenant is None or doc["tenant_id"] == tenant):
+                    doc[prop] = row["embedding"]
+            return _FakeResult([])
+
         if "SET d.embedding_" in q and "$embedding" in q:
             prop = re.search(r"SET d\.(\w+) = \$embedding", q).group(1)
             doc = self.graph.docs.get(params["id"])
@@ -423,6 +440,18 @@ class _FakeSession:
             return _FakeResult([])
 
         # ── CREATE Document (add_point_to_tenant) ─────────────────────────
+        if "UNWIND $rows AS row" in q and "CREATE (d:Document" in q:
+            created = []
+            for row in params["rows"]:
+                self.graph.docs[row["id"]] = {
+                    "id": row["id"],
+                    "tenant_id": tenant,
+                    "content": row["content"],
+                    "collection": params["collection_name"],
+                }
+                created.append({"id": row["id"]})
+            return _FakeResult(created)
+
         if "CREATE (d:Document {" in q:
             self.graph.docs[params["id"]] = {
                 "id": params["id"],
@@ -815,7 +844,8 @@ def test_add_point_writes_versioned_embedding_and_reads_find_it():
         "the legacy global embedding property must not be written"
     )
     assert any(
-        "MATCH (d:Document {id: $id, tenant_id: $tenant_id})" in q
+        "UNWIND $rows AS row" in q
+        and "MATCH (d:Document {id: row.id, tenant_id: $tenant_id})" in q
         for q, _ in graph.queries
     ), "the conditional embedding write must be tenant-filtered"
     # The Epoch was created with v1.

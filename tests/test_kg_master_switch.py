@@ -148,8 +148,35 @@ def _install_rabbit_hole_stub():
     phases_mod.IngestionPhase = IngestionPhase
     phases_mod.IngestionSource = IngestionSource
     phases_mod.PhaseResult = PhaseResult
+    phases_mod.ReuseDonor = type("ReuseDonor", (), {})
+    phases_mod.ReuseStale = type("ReuseStale", (), {})
     rabbit.phases = phases_mod
     sys.modules["cat.rabbit_hole.phases"] = phases_mod
+
+    chunks_mod = types.ModuleType("cat.rabbit_hole.chunks")
+    rabbit.chunks = chunks_mod
+    sys.modules["cat.rabbit_hole.chunks"] = chunks_mod
+
+    diagnosis_mod = types.ModuleType("cat.rabbit_hole.diagnosis")
+    diagnosis_mod.Finding = type("Finding", (), {})
+    diagnosis_mod.PhaseDiagnosis = type("PhaseDiagnosis", (), {})
+    rabbit.diagnosis = diagnosis_mod
+    sys.modules["cat.rabbit_hole.diagnosis"] = diagnosis_mod
+
+    batching_mod = types.ModuleType("cat.rabbit_hole.batching")
+
+    def _point_batch_size():
+        raw = os.environ.get("CAT_INGESTION_POINT_BATCH_SIZE")
+        try:
+            value = int(raw) if raw is not None else 0
+        except (TypeError, ValueError):
+            value = 0
+        return value if value > 0 else 256
+
+    batching_mod.point_batch_size = _point_batch_size
+    batching_mod.embed_batch_size = lambda: 64
+    rabbit.batching = batching_mod
+    sys.modules["cat.rabbit_hole.batching"] = batching_mod
     return phases_mod
 
 
@@ -191,20 +218,30 @@ def _install_cat_stub():
     _install_structured_llm_stub(services)
     _install_rabbit_hole_stub()
 
+    factory = types.ModuleType("cat.services.factory")
+    factory.__path__ = []
+    sys.modules["cat.services.factory"] = factory
+    services.factory = factory
+    embedder = types.ModuleType("cat.services.factory.embedder")
+    embedder.embedding_size = lambda *a, **kwargs: 0
+    sys.modules["cat.services.factory.embedder"] = embedder
+    factory.embedder = embedder
+
     memory = types.ModuleType("cat.services.memory")
     memory.__path__ = []
     sys.modules["cat.services.memory"] = memory
 
     models_mod = types.ModuleType("cat.services.memory.models")
-    class _PointStruct:
+
+    class _StubModel:
         def __init__(self, **kwargs):
             self.__dict__.update(kwargs)
 
-    models_mod.PointStruct = _PointStruct
-    models_mod.DocumentRecall = type("DocumentRecall", (), {})
-    models_mod.Record = type("Record", (), {})
-    models_mod.ScoredPoint = type("ScoredPoint", (), {})
-    models_mod.UpdateResult = type("UpdateResult", (), {})
+    models_mod.PointStruct = _StubModel
+    models_mod.DocumentRecall = _StubModel
+    models_mod.Record = _StubModel
+    models_mod.ScoredPoint = _StubModel
+    models_mod.UpdateResult = _StubModel
     # the core's enum: one copy for every harness (graph_fakes.py), checked against the core
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from graph_fakes import StubVectorMemoryType
@@ -335,6 +372,12 @@ class _FakeResult:
     async def _iter(self):
         for r in self._records:
             yield r
+
+    async def data(self):
+        return list(self._records)
+
+    async def single(self):
+        return self._records[0] if self._records else None
 
 
 class _FakeSession:

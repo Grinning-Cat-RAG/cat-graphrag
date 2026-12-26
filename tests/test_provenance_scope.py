@@ -59,7 +59,7 @@ if __name__ == "__main__":
         stored = []
         outcomes = [{"status": "not_ready", "reason": "busy"}, {"status": "done", "concepts": [{"text": "X"}], "relations": []}]
 
-        async def llm_extract(text, llm=None, attempt=1):
+        async def llm_extract(text, llm=None, attempt=1, source=None):
             return outcomes.pop(0)
 
         async def store(tenant_id, relations, source=None, document_ids=None, concept_gen=None):
@@ -133,7 +133,7 @@ if __name__ == "__main__":
         h = gf.FakeGraphStore().install(handler())
         built = []
 
-        async def derived(source, points, chat_id=None):
+        async def derived(source, points, chat_id=None, collection_name=None):
             built.append((source, chat_id, len(points)))
 
         h.create_derived_graph_for_source = derived

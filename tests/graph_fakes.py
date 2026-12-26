@@ -559,12 +559,28 @@ class _FakeResult:
     async def single(self):
         return self._record
 
+    async def data(self):
+        if isinstance(self._record, list):
+            return list(self._record)
+        return [] if self._record is None else [self._record]
+
+    def __aiter__(self):
+        return self._iter()
+
+    async def _iter(self):
+        records = self._record if isinstance(self._record, list) else (
+            [] if self._record is None else [self._record]
+        )
+        for record in records:
+            yield record
+
     async def consume(self):
         return None
 
 
 class _FakeSession:
-    """The two statements ``add_point_to_tenant`` runs: the Document CREATE and the conditional embedding SET."""
+    """The statements ``add_point_to_tenant``/``add_points_to_tenant`` run: the UNWIND Document CREATE and the
+    conditional embedding SET (plus the legacy per-point shapes)."""
 
     def __init__(self, store):
         self.store = store
@@ -576,6 +592,22 @@ class _FakeSession:
         return False
 
     async def run(self, query, **params):
+        if "UNWIND $rows AS row" in query and "CREATE (d:Document" in query:
+            created = []
+            for row in params["rows"]:
+                self.store.docs[row["id"]] = {
+                    "collection": params["collection_name"],
+                    "content": row["content"],
+                    "metadata": json.loads(row["metadata"]),
+                    "vector": None,
+                }
+                created.append({"id": row["id"]})
+            return _FakeResult(created)
+        if "UNWIND $rows AS row" in query and "SET d." in query and "row.embedding" in query:
+            for row in params["rows"]:
+                if row["id"] in self.store.docs:
+                    self.store.docs[row["id"]]["vector"] = row["embedding"]
+            return _FakeResult(None)
         if "CREATE (d:Document" in query:
             self.store.docs[params["id"]] = {
                 "collection": params["collection_name"],

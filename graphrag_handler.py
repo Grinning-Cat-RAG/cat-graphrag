@@ -139,6 +139,27 @@ _EXTRACTION_TASK_PREFIX = "graphrag-extraction:"
 #: Points read per query when every point of a collection is listed (``get_all_tenant_points`` without a limit).
 _PAGE_SIZE = 1000
 
+#: Chunks extracted concurrently in one sub-batch of the spaCy phase (bounded memory and CPU burst).
+_EXTRACTION_BATCH_SIZE = 32
+
+
+def _point_batch_size() -> int:
+    """The core's configured point batch size (``CAT_INGESTION_POINT_BATCH_SIZE``, default 256)."""
+    from cat.rabbit_hole.batching import point_batch_size
+
+    return point_batch_size()
+
+
+async def _result_rows(result: Any) -> List[Dict[str, Any]]:
+    """Consume a Neo4j result as a list of records (tolerant of the standalone harness fakes)."""
+    data = getattr(result, "data", None)
+    if callable(data):
+        return list(await data())
+    rows: List[Dict[str, Any]] = []
+    async for record in result:
+        rows.append(record)
+    return rows
+
 
 def _is_openrouter(llm: Any) -> bool:
     """Whether ``llm`` targets OpenRouter, the only API that knows ``reasoning``.
@@ -1548,19 +1569,22 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         """
         Adds a document:
         - Creates a Document node with embedding
-        - Starts the extraction and the similarity edges in the background when the source's ingestion is writing it
-          (``route``, decided by ``add_points_to_tenant``: see ``_graph_routes``); called alone (e.g. the memory API),
-          the point is routed here as a write of its own
+        - Starts the similarity edges in the background for a point without a source (``_ROUTE_SIMILARITY``); the
+          ingestion route (``_ROUTE_PHASE``) starts no per-point task: the spaCy phase extracts the source page by
+          page and creates its similarity edges. Outside an ingestion the work goes to the graph phases (resume) or
+          to a job (see ``_graph_routes``). ``skip_graph`` is kept for backward compatibility (the legacy staging
+          pass no longer starts extraction tasks).
         """
         await self._ensure_connected()
         routes = None
         if route is None:
             routes = await self._graph_routes(collection_name, [metadata or {}])
             route = routes[_route_key(metadata or {})]
-        # outside an ingestion the work goes to the graph phases (resume) or to a job, which both rebuild the
-        # extraction AND the similarity edges: tasks here would die with the request's handler, unjoined
-        extract = route == _ROUTE_PHASE
-        similarity = route in (_ROUTE_PHASE, _ROUTE_SIMILARITY)
+        # The ingestion route (``_ROUTE_PHASE``) no longer spawns per-point tasks: the spaCy phase extracts the
+        # source page by page and creates its similarity edges. Outside an ingestion the work goes to the graph
+        # phases (resume) or to a job, which both rebuild the extraction AND the similarity edges: tasks here would
+        # die with the request's handler, unjoined. A point without a source keeps its similarity task.
+        similarity = route == _ROUTE_SIMILARITY
 
         point_id = id_point or str(uuid.uuid4())
 
@@ -1586,131 +1610,27 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         # backfill phase set the vector later.
         vector_valid = self._is_valid_vector(vector_list)
         if not vector_valid:
-            # The chunk is intentionally kept (graph reachability), but a
-            # source whose chunks ALL have zero/non-finite vectors must stay
-            # visible: log the source, the chunk index/id and a running counter
-            # (dense stores drop these points silently).
-            source = (metadata or {}).get("source")
-            self._zero_norm_dropped = getattr(self, "_zero_norm_dropped", 0) + 1
-            log.warning(
-                f"[GraphRAG] Storing point {point_id} WITHOUT embedding: "
-                "embedding vector has zero or non-finite L2-norm. "
-                f"source={source!r} chunk_index={point_index} "
-                f"zero_norm_dropped={self._zero_norm_dropped}. The embedder may "
-                "have returned a fallback zero tensor (e.g. empty input, cold-start "
-                "failure, or unreachable model). The chunk is kept (graph relations "
-                "still find it) and the embedding can be backfilled later."
-            )
+            self._log_zero_norm(point_id, metadata, point_index)
 
-        # Neo4j does not support Map-type node properties (only primitives /
-        # arrays of primitives are allowed).  Serialise to a JSON string so the
-        # CREATE never raises ClientError.Statement.TypeError.  All retrieve
-        # helpers already call json.loads() when they get back a string, so this
-        # is fully backward-compatible.
-        metadata_json = json.dumps(metadata or {})
-
-        # Resolve the current generation's embedding property name (versioned
-        # schema, todo 11 P4). The write must target the SAME per-agent
-        # property the versioned read paths query, not the bare unversioned
-        # `embedding` — otherwise new documents are invisible to the
-        # versioned vector index and the first recall returns embedding: null.
-        gen = await self._read_generation()
-        if gen != self._generation:
-            self._rebuild_for_generation(gen)
-        embedding_prop = self._names["embedding_prop"]
-
-        # The embedding property is set ONLY when the vector is valid: a node
-        # stored without the embedding property is skipped by the vector index but
-        # stays reachable via the graph (entity/relation recall, keywords).
-        create_query = """
-        MATCH (c:Collection {name: $collection_name, tenant_id: $tenant_id})
-        CREATE (d:Document {
-            id: $id,
-            content: $content,
-            metadata: $metadata,
-            tenant_id: $tenant_id,
-            created_at: datetime()
-        })
-        CREATE (d)-[:BELONGS_TO]->(c)
-        RETURN d.id AS id
-        """
-
-        async with self._get_session() as session:
-            result = await session.run(
-                cast(LiteralString, create_query),
-                collection_name=collection_name,
-                tenant_id=self.agent_id,
-                id=point_id,
-                content=content,
-                metadata=metadata_json,
-            )
-            # Consuming the result surfaces any server-side error immediately
-            # (otherwise the async driver silently discards it on session close).
-            record = await result.single()
-            if record is None:
-                log.warning(
-                    f"[GraphRAG] Document {point_id} was NOT created: "
-                    f"collection '{collection_name}' not found for tenant '{self.agent_id}'. "
-                    "Make sure initialize() was called before ingesting documents."
-                )
-                return None
-
-        # Set the embedding only when valid — a second, conditional write keeps
-        # the CREATE simple and makes the "no embedding" state explicit.
-        if vector_valid:
-            async with self._get_session() as session:
-                await session.run(
-                    cast(
-                        LiteralString,
-                        f"MATCH (d:Document {{id: $id, tenant_id: $tenant_id}}) SET d.{embedding_prop} = $embedding",
-                    ),
-                    id=point_id,
-                    tenant_id=self.agent_id,
-                    embedding=vector_list,
-                )
-
-        # Start entity extraction in the background, whatever the vector: a
-        # payload-only document (zero/empty vector, e.g. an image under a
-        # non-multimodal embedder) still builds the graph.
-        # The gate is the PASS (``skip_graph``, set by ``add_points_to_tenant`` from
-        # ``_is_empty_vector_staging_pass``), not vector validity. Catalogue-card text is never source prose and
-        # must not feed the entity graph, but the FLAG alone is never a veto: content wins (a real prose chunk can
-        # carry leaked card metadata), so only the card HEADER excludes the point.
-        if (
-            extract
-            and not skip_graph
-            and not self._looks_like_catalogue_card_content(content or "")
-            and self._enable_entity_extraction
-            and self._entity_extractor
-        ):
-            # EXTRACTION ONLY: the child is CPU-bound and lock-free, so every
-            # chunk of the source may extract in parallel. It returns the
-            # extracted batch; the source's ONE write happens in the spaCy
-            # phase (``run_spacy_extraction_phase`` -> ``_write_source_graph``)
-            # when the batch is joined (never one write transaction per chunk).
-            # Named after the point: the phase keeps only the product of the source's CURRENT points.
-            task = asyncio.create_task(
-                self._extract_document_graph(point_id, content, metadata),
-                name=f"{_EXTRACTION_TASK_PREFIX}{point_id}",
-            )
-            self._pending_entity_tasks.append(task)
-            self._track_source_task(metadata, task)
+        row = {
+            "id": point_id,
+            "content": content,
+            "metadata": json.dumps(metadata or {}),
+            "vector": vector_list,
+            "vector_valid": vector_valid,
+            "metadata_dict": metadata,
+            "route": route,
+            "point_index": point_index,
+        }
+        created = await self._write_document_rows(collection_name, [row])
+        if not created:
+            return None
 
         # Create SIMILAR_TO relationships in the background (tracked for clean shutdown)
         # Only when the vector is valid: a zero/non-finite vector would produce
         # meaningless (or failing) vector-similarity edges.
         if vector_valid and similarity:
-            # Same detached-context rule as entity extraction above.
-            # Named so ``_gather_source_tasks`` can tell a similarity failure
-            # (no extraction product lost) from an extraction failure.
-            sim_task = asyncio.create_task(
-                detached_write_task(
-                    self._create_similarity_relationships(point_id, vector_list, collection_name)
-                ),
-                name=f"{_SIMILARITY_TASK_PREFIX}{point_id}",
-            )
-            self._pending_entity_tasks.append(sim_task)
-            self._track_source_task(metadata, sim_task)
+            self._spawn_similarity_task(point_id, vector_list, collection_name, metadata)
 
         # Clean up completed tasks in the FLAT view only (close() bookkeeping).
         # The per-source view is deliberately NOT pruned here: the spaCy phase
@@ -1734,6 +1654,105 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             },
             vector=vector_list,
         )
+
+    def _log_zero_norm(self, point_id: str, metadata: Optional[Dict], point_index: Optional[int]) -> None:
+        """Count and log a point stored without embedding (zero/non-finite vector)."""
+        source = (metadata or {}).get("source")
+        self._zero_norm_dropped = getattr(self, "_zero_norm_dropped", 0) + 1
+        log.warning(
+            f"[GraphRAG] Storing point {point_id} WITHOUT embedding: "
+            "embedding vector has zero or non-finite L2-norm. "
+            f"source={source!r} chunk_index={point_index} "
+            f"zero_norm_dropped={self._zero_norm_dropped}. The embedder may "
+            "have returned a fallback zero tensor (e.g. empty input, cold-start "
+            "failure, or unreachable model). The chunk is kept (graph relations "
+            "still find it) and the embedding can be backfilled later."
+        )
+
+    def _spawn_similarity_task(
+        self, point_id: str, vector_list: List[float], collection_name: str, metadata: Optional[Dict]
+    ) -> None:
+        """Start the background similarity task of a point written outside an ingestion (``_ROUTE_SIMILARITY``)."""
+        sim_task = asyncio.create_task(
+            detached_write_task(
+                self._create_similarity_relationships(point_id, vector_list, collection_name)
+            ),
+            name=f"{_SIMILARITY_TASK_PREFIX}{point_id}",
+        )
+        self._pending_entity_tasks.append(sim_task)
+        self._track_source_task(metadata, sim_task)
+
+    async def _write_document_rows(
+        self, collection_name: str, rows: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Write a slice of Document rows with UNWIND (CREATE + conditional embedding SET).
+
+        Each row carries ``id``, ``content``, ``metadata`` (JSON string), ``vector`` and ``vector_valid``. Returns the
+        rows whose Document was created (the collection exists), in input order; a missing collection logs the same
+        warning per point and excludes it (no embedding, no task, no similarity).
+        """
+        if not rows:
+            return []
+        gen = await self._read_generation()
+        if gen != self._generation:
+            self._rebuild_for_generation(gen)
+        embedding_prop = self._names["embedding_prop"]
+
+        create_query = """
+        UNWIND $rows AS row
+        MATCH (c:Collection {name: $collection_name, tenant_id: $tenant_id})
+        CREATE (d:Document {
+            id: row.id,
+            content: row.content,
+            metadata: row.metadata,
+            tenant_id: $tenant_id,
+            created_at: datetime()
+        })
+        CREATE (d)-[:BELONGS_TO]->(c)
+        RETURN row.id AS id
+        """
+        async with self._get_session() as session:
+            result = await session.run(
+                cast(LiteralString, create_query),
+                collection_name=collection_name,
+                tenant_id=self.agent_id,
+                rows=[
+                    {"id": row["id"], "content": row["content"], "metadata": row["metadata"]}
+                    for row in rows
+                ],
+            )
+            # Consuming the result surfaces any server-side error immediately
+            # (otherwise the async driver silently discards it on session close).
+            records = await _result_rows(result)
+        created_ids = {record["id"] for record in records if record.get("id") is not None}
+        created = [row for row in rows if row["id"] in created_ids]
+        for row in rows:
+            if row["id"] not in created_ids:
+                log.warning(
+                    f"[GraphRAG] Document {row['id']} was NOT created: "
+                    f"collection '{collection_name}' not found for tenant '{self.agent_id}'. "
+                    "Make sure initialize() was called before ingesting documents."
+                )
+        if not created:
+            return []
+        # Set the embedding only when valid — a second, conditional write keeps
+        # the CREATE simple and makes the "no embedding" state explicit.
+        valid = [row for row in created if row["vector_valid"]]
+        if valid:
+            async with self._get_session() as session:
+                await session.run(
+                    cast(
+                        LiteralString,
+                        f"""
+                        UNWIND $rows AS row
+                        MATCH (d:Document {{id: row.id, tenant_id: $tenant_id}})
+                        SET d.{embedding_prop} = row.embedding
+                        """,
+                    ),
+                    tenant_id=self.agent_id,
+                    rows=[{"id": row["id"], "embedding": row["vector"]} for row in valid],
+                )
+        return created
 
     # ========== GRAPH PHASES (phases.py) ==========
 
@@ -1828,29 +1847,79 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         points, _ = await self.get_all_tenant_points(collection_name, metadata=metadata, with_vectors=True)
         return points
 
+    async def iter_source_points(
+        self,
+        collection_name: str,
+        source: str,
+        chat_id: Optional[str] = None,
+        with_vectors: bool = True,
+        page_size: Optional[int] = None,
+    ):
+        """Yield the stored points of ONE source page by page (finite limit, never ``limit=None``).
+
+        Each page is read with ``limit=page_size or point_batch_size()`` and the next offset until
+        ``next_offset is None``; the caller releases a page before pulling the next one.
+        """
+        metadata = {"source": source} | ({"chat_id": chat_id} if chat_id else {})
+        limit = page_size or _point_batch_size()
+        offset: Optional[str] = None
+        while True:
+            page, next_offset = await self.get_all_tenant_points(
+                collection_name,
+                limit=limit,
+                offset=offset,
+                metadata=metadata,
+                with_vectors=with_vectors,
+            )
+            if page:
+                yield page
+            if next_offset is None:
+                return
+            offset = next_offset
+
+    @staticmethod
+    def _task_point_id(task: asyncio.Task) -> Optional[str]:
+        """The point id a tracked task belongs to (extraction or similarity), or None for an unnamed task."""
+        get_name = getattr(task, "get_name", None)
+        name = str(get_name()) if callable(get_name) else ""
+        if name.startswith(_EXTRACTION_TASK_PREFIX):
+            return name[len(_EXTRACTION_TASK_PREFIX):]
+        if name.startswith(_SIMILARITY_TASK_PREFIX):
+            return name[len(_SIMILARITY_TASK_PREFIX):]
+        return None
+
     async def run_spacy_extraction_phase(
         self, source: str, collection_name: str, chat_id: Optional[str] = None
     ) -> Dict[str, Any]:
         """The ``graph_spacy_extraction`` phase of one source: its NER + link + similarity graph, REPLACED.
 
-        1. takes the source's background extraction tasks (started by ``add_point_to_tenant`` while the embedding
-           phase stored the points);
-        2. purges the spaCy graph the source contributed before (``purge_source_graph_artifacts(..., phase=...)``):
-           the phase replaces its product, never adds to it (new content, changed spaCy models, a resume after a
-           crash); the LLM concepts are left untouched (the LLM phase purges its own product);
-        3. joins the tasks, keeping the product of the source's CURRENT points only; when a current point has none
-           (a resume: the tasks lived in another process) or a chunk failed, extracts every stored chunk CONCURRENTLY
-           (spaCy is CPU-bound, no Neo4j locks);
-        4. writes the source's graph in ONE transaction (sequential batches above the guard) and recreates the
-           similarity edges of the points with a valid vector.
+        1. takes the source's pending extraction tasks (if any: the ingestion route no longer starts them, the
+           task-join path stays for tasks already pending);
+        2. confirms at least one stored point page exists (else joins the tasks and returns the no-stored-points
+           error), then purges the spaCy graph the source contributed before
+           (``purge_source_graph_artifacts(..., phase=...)``): the phase replaces its product, never adds to it (new
+           content, changed spaCy models, a resume after a crash); the LLM concepts are left untouched (the LLM
+           phase purges its own product);
+        3. streams the source's points page by page (``iter_source_points``, finite limit): for each page it selects
+           the content points, joins their pending extraction tasks or extracts the page's chunks in sub-batches of
+           ``_EXTRACTION_BATCH_SIZE`` (spaCy is CPU-bound, no Neo4j locks), writes the page's accumulated graph via
+           ``_write_source_graph`` (batched above ``GRAPH_WRITE_BATCH_MAX_ITEMS``; the per-call metadata merge reads
+           the existing metadata, so cross-page MERGE converges) and creates the similarity edges of the page's
+           valid vectors; the page is released before the next;
+        4. awaits/discards any leftover tasks at the end.
 
         Returns ``done`` (with ``processed`` = entities + relations, or an ``empty-extraction`` warning when the
         content has no entities) or ``error`` when the source has no stored point (the embedding phase stores them
         before this phase runs). Exceptions propagate: the core records the phase as ``error``.
         """
         tasks = self._pending_source_tasks.pop(self._source_key(source, chat_id), [])
-        points = await self.get_source_points(collection_name, source, chat_id)
-        if not points:
+        pages = self.iter_source_points(collection_name, source, chat_id, with_vectors=True)
+        try:
+            first_page = await pages.__anext__()
+        except StopAsyncIteration:
+            first_page = None
+        if first_page is None:
+            await pages.aclose()
             if tasks:
                 await self._gather_source_tasks(source, tasks)  # nothing to attach their product to
             return {"status": "error", "reason": f"no stored points for source '{source}'"}
@@ -1858,51 +1927,87 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         from .phases import GRAPH_SPACY_PHASE
 
         await self.purge_source_graph_artifacts(source, collection_name, chat_id, phase=GRAPH_SPACY_PHASE)
-        # Entity extraction runs on real text only, with the SAME content-first selection as the LLM phase: blank,
-        # image, binary and catalogue-card-header points are dropped. The card FLAG alone is never a veto: content
-        # wins, so real prose that merely inherited card metadata still extracts.
-        content_points = self._select_extraction_text_points(points)
-        batch = (
-            await self._gather_source_tasks(source, tasks, {str(p.id) for p in content_points}) if tasks else None
-        )
-
         extracting = bool(self._enable_entity_extraction and self._entity_extractor)
-        if batch is None and extracting:
-            await self._ensure_current_embedder()
-            extractions = await asyncio.gather(
-                *(
-                    self._extract_document_graph(
-                        p.id,
-                        (getattr(p, "payload", None) or {}).get("page_content", ""),
-                        (getattr(p, "payload", None) or {}).get("metadata", {}),
+        embedder_ready = False
+        processed = 0
+        char_count = 0
+        chunk_count = 0
+
+        async def process_page(page: List[Any]) -> None:
+            nonlocal tasks, embedder_ready, processed, char_count, chunk_count
+            # Entity extraction runs on real text only, with the SAME content-first selection as the LLM phase:
+            # blank, image, binary and catalogue-card-header points are dropped. The card FLAG alone is never a
+            # veto: content wins, so real prose that merely inherited card metadata still extracts.
+            content_points = self._select_extraction_text_points(page)
+            page_ids = {str(p.id) for p in content_points}
+            page_tasks: List[asyncio.Task] = []
+            remaining_tasks: List[asyncio.Task] = []
+            for task in tasks:
+                point_id = self._task_point_id(task)
+                if point_id is None or point_id in page_ids:
+                    page_tasks.append(task)
+                else:
+                    remaining_tasks.append(task)
+            tasks = remaining_tasks
+            batch = (
+                await self._gather_source_tasks(source, page_tasks, page_ids) if page_tasks else None
+            )
+            if batch is None and extracting:
+                if not embedder_ready:
+                    await self._ensure_current_embedder()
+                    embedder_ready = True
+                batch = {"entities": [], "mentions": [], "relations": []}
+                for start in range(0, len(content_points), _EXTRACTION_BATCH_SIZE):
+                    sub_batch = content_points[start:start + _EXTRACTION_BATCH_SIZE]
+                    extractions = await asyncio.gather(
+                        *(
+                            self._extract_document_graph(
+                                p.id,
+                                (getattr(p, "payload", None) or {}).get("page_content", ""),
+                                (getattr(p, "payload", None) or {}).get("metadata", {}),
+                            )
+                            for p in sub_batch
+                        )
                     )
-                    for p in content_points
+                    for extracted in extractions:
+                        if extracted:
+                            for key in batch:
+                                batch[key].extend(extracted.get(key) or [])
+            batch = batch or {"entities": [], "mentions": [], "relations": []}
+
+            if batch["entities"] or batch["relations"]:
+                await self._write_source_graph(
+                    batch["entities"], batch["mentions"], batch["relations"],
+                    operation=f"write source graph for '{source}'",
                 )
+
+            for p in page:
+                vector = getattr(p, "vector", None)
+                if vector and self._is_valid_vector(vector):
+                    await self._create_similarity_relationships(p.id, vector, collection_name)
+
+            processed += len(batch["entities"]) + len(batch["relations"])
+            char_count += sum(
+                len((getattr(p, "payload", None) or {}).get("page_content", ""))
+                for p in content_points
             )
-            batch = {"entities": [], "mentions": [], "relations": []}
-            for extracted in extractions:
-                if extracted:
-                    for key in batch:
-                        batch[key].extend(extracted.get(key) or [])
-        batch = batch or {"entities": [], "mentions": [], "relations": []}
+            chunk_count += len(content_points)
 
-        if batch["entities"] or batch["relations"]:
-            await self._write_source_graph(
-                batch["entities"], batch["mentions"], batch["relations"],
-                operation=f"write source graph for '{source}'",
-            )
+        try:
+            await process_page(first_page)
+            del first_page
+            async for page in pages:
+                await process_page(page)
+                del page
+        finally:
+            await pages.aclose()
+            if tasks:
+                await self._gather_source_tasks(source, tasks)  # await/discard leftover tasks
 
-        for p in points:
-            vector = getattr(p, "vector", None)
-            if vector and self._is_valid_vector(vector):
-                await self._create_similarity_relationships(p.id, vector, collection_name)
-
-        processed = len(batch["entities"]) + len(batch["relations"])
         if extracting and processed == 0:
             # The phase RAN correctly and found nothing: a content property,
             # not a failure (``done`` + warning: no retry, dependents run).
-            char_count = sum(len((p.payload or {}).get("page_content", "")) for p in content_points)
-            message = f"no entities found in {char_count} chars of {len(content_points)} chunks for '{source}'"
+            message = f"no entities found in {char_count} chars of {chunk_count} chunks for '{source}'"
             log.warning(f"[GraphRAG] spaCy extraction {message}")
             return {"status": "done", "warnings": [{"code": "empty-extraction", "message": message}], "processed": 0}
         return {"status": "done", "processed": processed}
@@ -3624,18 +3729,50 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 )
             staging_flags.append(staging_cache[key])
 
+        # Build the Document rows of this call (per-point guards preserved) and write them in UNWIND slices of
+        # ``point_batch_size()``: the core's embedding phase calls this method once per embedding batch.
+        rows: List[Dict[str, Any]] = []
         for index, (point, is_staging) in enumerate(zip(points, staging_flags)):
-            metadata = point.payload.get("metadata", {})  # type: ignore[union-attr]
-            await self.add_point_to_tenant(
-                collection_name,
-                point.payload.get("page_content", ""),  # type: ignore[arg-type]
-                point.vector,
-                metadata,  # type: ignore[arg-type]
-                str(point.id),
-                skip_graph=is_staging,
-                point_index=index,
-                route=routes[_route_key(metadata or {})],
-            )
+            metadata = (point.payload or {}).get("metadata", {}) or {}
+            content = (point.payload or {}).get("page_content", "")
+            point_id = str(point.id)
+            if not content or not content.strip():
+                log.warning(
+                    f"[GraphRAG] Skipping point {point_id}: content is empty or whitespace-only. "
+                    "Check the document splitter / loader upstream."
+                )
+                continue
+            vector_list = list(point.vector)
+            vector_valid = self._is_valid_vector(vector_list)
+            if not vector_valid:
+                self._log_zero_norm(point_id, metadata, index)
+            rows.append({
+                "id": point_id,
+                "content": content,
+                "metadata": json.dumps(metadata),
+                "vector": vector_list,
+                "vector_valid": vector_valid,
+                "metadata_dict": metadata,
+                "route": routes[_route_key(metadata)],
+                "point_index": index,
+                "is_staging": is_staging,
+            })
+
+        created_rows: List[Dict[str, Any]] = []
+        if rows:
+            batch_size = _point_batch_size()
+            for start in range(0, len(rows), batch_size):
+                created_rows.extend(
+                    await self._write_document_rows(collection_name, rows[start:start + batch_size])
+                )
+
+        for row in created_rows:
+            if row["vector_valid"] and row["route"] == _ROUTE_SIMILARITY:
+                self._spawn_similarity_task(
+                    row["id"], row["vector"], collection_name, row["metadata_dict"]
+                )
+
+        self._pending_entity_tasks = [t for t in self._pending_entity_tasks if not t.done()]
 
         # Derived structure graph (SourceFile / NEXT / Section / ...). The
         # entity and concept graph is built by the graph phases (phases.py).
@@ -3653,7 +3790,9 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         for (source, chat_id), src_points in sources.items():
             if all(staging_by_source[(source, chat_id)]):
                 continue
-            await self.create_derived_graph_for_source(source, src_points, chat_id)
+            await self.create_derived_graph_for_source(
+                source, src_points, chat_id, collection_name=collection_name
+            )
 
         await self._after_outside_writes(collection_name, routes)
         return UpdateResult(status="completed", operation_id=operation_id)
@@ -5478,6 +5617,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         source: str,
         stored_points: List[PointStruct],
         chat_id: Optional[str] = None,
+        collection_name: Optional[str] = None,
     ) -> None:
         """
         Create the document-structure graph of a source from its stored points.
@@ -5485,6 +5625,12 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
 
         Handles chunkers with different metadata profiles gracefully — only
         creates structure that the available metadata supports.
+
+        The structure is rebuilt from the source's WHOLE ordered document index
+        (all batches written so far), so splitting an embedding upsert into
+        batches yields the same SourceFile / PART_OF / NEXT / Section /
+        Paragraph / FormulaChunk / CHILD_OF / HAS_SUMMARY graph as one call.
+        Every write is an idempotent MERGE.
 
         Always created (require only source; ordering uses start_index when the
         chunker provides it, falling back to chunk_index, and finally to the
@@ -5504,53 +5650,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
 
         await self._ensure_connected()
         tenant_id = self.agent_id
-
-        # Separate regular points from the CATALOG card, extract metadata
-        catalogue_id: str | None = None
-        regular_points: List[Dict[str, Any]] = []
-
-        for p in stored_points:
-            meta = (p.payload or {}).get("metadata", {}) or {}
-            if meta.get("is_catalogue_card"):
-                catalogue_id = p.id
-                continue
-            ci = meta.get("chunk_index")
-            if ci is not None:
-                regular_points.append({
-                    "id": p.id,
-                    "chunk_index": ci,
-                    "start_index": meta.get("start_index"),
-                    "chunk_level": meta.get("chunk_level"),
-                    "parent_id": meta.get("parent_id"),
-                    "has_formula": meta.get("has_formula", False),
-                })
-
-        if not regular_points:
-            # Fallback: points written without chunk_index (e.g. by a plugin
-            # calling the vector handler directly). Derive chunk order from the
-            # arrival order of the points instead, so the derived graph still
-            # runs. The CATALOG card stays excluded.
-            for p in stored_points:
-                meta = (p.payload or {}).get("metadata", {}) or {}
-                if meta.get("is_catalogue_card"):
-                    continue
-                regular_points.append({
-                    "id": p.id,
-                    "chunk_index": len(regular_points),
-                    "start_index": meta.get("start_index"),
-                    "chunk_level": meta.get("chunk_level"),
-                    "parent_id": meta.get("parent_id"),
-                    "has_formula": meta.get("has_formula", False),
-                })
-            if not regular_points:
-                return
-
-        regular_points.sort(
-            key=lambda x: x["start_index"]
-            if x.get("start_index") is not None
-            else x["chunk_index"]
-        )
-        point_ids = [rp["id"] for rp in regular_points]
+        key = provenance_key(source, chat_id)
 
         # LOCK SCOPE: only the Neo4j derived-graph writes (steps 1-7)
         # run under the tenant write lock. Step 8 (LLM concept
@@ -5559,12 +5659,28 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             self, None, "create derived graph for source"
         ):
             async with self._get_session() as session:
+                # 0 — the source's whole ordered document index (all batches written so far), so the structure is
+                # independent of which embedding batch triggered this call. Falls back to the points of this call
+                # when the store returns no rows (e.g. a fake session in the unit harnesses).
+                index_rows = await self._source_document_index(
+                    session, source, chat_id, collection_name
+                )
+                regular_points, catalogue_id = self._derived_index(index_rows, stored_points)
+                if not regular_points:
+                    return
+                regular_points.sort(
+                    key=lambda x: x["start_index"]
+                    if x.get("start_index") is not None
+                    else x["chunk_index"]
+                )
+                point_ids = [rp["id"] for rp in regular_points]
+
                 # 1 — SourceFile node (idempotent), one per source: its key is the source's provenance key, so a
                 # knowledge base file and a chat file with the same name have one each (a node written before the
                 # key is swept once its pieces are replaced)
                 await session.run(
                     "MERGE (sf:SourceFile {key: $key, tenant_id: $tenant_id}) ON CREATE SET sf.name = $source",
-                    key=provenance_key(source, chat_id),
+                    key=key,
                     source=source,
                     tenant_id=tenant_id,
                 )
@@ -5578,7 +5694,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                     MERGE (d)-[:PART_OF]->(sf)
                     """,
                     point_ids=point_ids,
-                    key=provenance_key(source, chat_id),
+                    key=key,
                     tenant_id=tenant_id,
                 )
 
@@ -5663,7 +5779,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                         MERGE (sf)-[:HAS_SUMMARY]->(card)
                         """,
                         card_id=catalogue_id,
-                        key=provenance_key(source, chat_id),
+                        key=key,
                         tenant_id=tenant_id,
                     )
 
@@ -5674,6 +5790,114 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             f"{len(formula_ids)} formula, {len(child_pairs)} child_of, "
             f"card={'yes' if catalogue_id else 'no'}"
         )
+
+    async def _source_document_index(
+        self,
+        session,
+        source: str,
+        chat_id: Optional[str],
+        collection_name: Optional[str],
+    ) -> List[Dict[str, Any]]:
+        """The lightweight index of a source's Documents (id + metadata), across every batch written so far."""
+        params: Dict[str, Any] = {
+            "tenant_id": self.agent_id,
+            "source_fragment": f'"source": {json.dumps(source)}',
+        }
+        where = ["d.tenant_id = $tenant_id", "d.metadata CONTAINS $source_fragment"]
+        if chat_id:
+            params["chat_fragment"] = f'"chat_id": {json.dumps(chat_id)}'
+            where.append("d.metadata CONTAINS $chat_fragment")
+        if collection_name:
+            params["collection_name"] = collection_name
+            match = (
+                "MATCH (c:Collection {name: $collection_name, tenant_id: $tenant_id})"
+                "<-[:BELONGS_TO]-(d:Document)"
+            )
+        else:
+            match = "MATCH (d:Document)"
+        query = f"""
+        {match}
+        WHERE {' AND '.join(where)}
+        RETURN d.id AS id, d.metadata AS metadata
+        ORDER BY d.id
+        """
+        result = await session.run(cast(LiteralString, query), **params)
+        rows = await _result_rows(result)
+        return [
+            {"id": row["id"], "metadata": _stored_metadata(row.get("metadata"))}
+            for row in rows
+            if row.get("id") is not None
+        ]
+
+    @staticmethod
+    def _derived_index(
+        index_rows: List[Dict[str, Any]], stored_points: List[PointStruct]
+    ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        """The ordered document index of the derived graph: the store's rows when present, else the passed points."""
+        catalogue_id: Optional[str] = None
+        regular_points: List[Dict[str, Any]] = []
+        if index_rows:
+            for row in index_rows:
+                meta = row["metadata"]
+                if meta.get("is_catalogue_card"):
+                    catalogue_id = row["id"]
+                    continue
+                ci = meta.get("chunk_index")
+                if ci is not None:
+                    regular_points.append({
+                        "id": row["id"],
+                        "chunk_index": ci,
+                        "start_index": meta.get("start_index"),
+                        "chunk_level": meta.get("chunk_level"),
+                        "parent_id": meta.get("parent_id"),
+                        "has_formula": meta.get("has_formula", False),
+                    })
+            if not regular_points:
+                # points written without chunk_index: the store's id order is the stable whole-source order
+                for row in index_rows:
+                    meta = row["metadata"]
+                    if meta.get("is_catalogue_card"):
+                        continue
+                    regular_points.append({
+                        "id": row["id"],
+                        "chunk_index": len(regular_points),
+                        "start_index": meta.get("start_index"),
+                        "chunk_level": meta.get("chunk_level"),
+                        "parent_id": meta.get("parent_id"),
+                        "has_formula": meta.get("has_formula", False),
+                    })
+            return regular_points, catalogue_id
+
+        # Fallback: the points of this call (e.g. a fake session in the unit harnesses, or no Document yet).
+        for p in stored_points:
+            meta = (p.payload or {}).get("metadata", {}) or {}
+            if meta.get("is_catalogue_card"):
+                catalogue_id = p.id
+                continue
+            ci = meta.get("chunk_index")
+            if ci is not None:
+                regular_points.append({
+                    "id": p.id,
+                    "chunk_index": ci,
+                    "start_index": meta.get("start_index"),
+                    "chunk_level": meta.get("chunk_level"),
+                    "parent_id": meta.get("parent_id"),
+                    "has_formula": meta.get("has_formula", False),
+                })
+        if not regular_points:
+            for p in stored_points:
+                meta = (p.payload or {}).get("metadata", {}) or {}
+                if meta.get("is_catalogue_card"):
+                    continue
+                regular_points.append({
+                    "id": p.id,
+                    "chunk_index": len(regular_points),
+                    "start_index": meta.get("start_index"),
+                    "chunk_level": meta.get("chunk_level"),
+                    "parent_id": meta.get("parent_id"),
+                    "has_formula": meta.get("has_formula", False),
+                })
+        return regular_points, catalogue_id
 
     async def _resolve_agent_llm(self) -> Optional[Any]:
         """Resolve the agent's configured LLM without a ``StrayCat`` reference.

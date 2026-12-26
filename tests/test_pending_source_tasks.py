@@ -124,14 +124,25 @@ if __name__ == "__main__":
             self.payload = {"page_content": content, "metadata": {"source": source}}
 
     async def _track_points(handler, source, point_ids, chat_id=None):
+        """Start the per-point extraction and similarity tasks the old ingestion route used to spawn, so the
+        task-join path of the spaCy phase is exercised (the ingestion route itself no longer spawns them)."""
+        collection = DECLARATIVE if chat_id is None else EPISODIC
         for point_id in point_ids:
-            await handler.add_point_to_tenant(
-                collection_name=DECLARATIVE if chat_id is None else EPISODIC,
-                content=f"content {point_id}",
-                vector=[0.1, 0.2, 0.3],
-                metadata={"source": source} | ({"chat_id": chat_id} if chat_id else {}),
-                id_point=point_id,
+            metadata = {"source": source} | ({"chat_id": chat_id} if chat_id else {})
+            task = asyncio.create_task(
+                handler._extract_document_graph(point_id, f"content {point_id}", metadata),
+                name=f"{graphrag_handler._EXTRACTION_TASK_PREFIX}{point_id}",
             )
+            handler._pending_entity_tasks.append(task)
+            handler._track_source_task(metadata, task)
+            sim_task = asyncio.create_task(
+                graphrag_handler.detached_write_task(
+                    handler._create_similarity_relationships(point_id, [0.1, 0.2, 0.3], collection)
+                ),
+                name=f"{graphrag_handler._SIMILARITY_TASK_PREFIX}{point_id}",
+            )
+            handler._pending_entity_tasks.append(sim_task)
+            handler._track_source_task(metadata, sim_task)
             # Let this point's extraction finish BEFORE the next
             # add_point_to_tenant reaches its (former) prune point.
             for _ in range(5):
@@ -141,12 +152,17 @@ if __name__ == "__main__":
         async def get_source_points(collection_name, src, chat_id=None):
             return [_Point(pid, f"content {pid}", source) for pid in point_ids]
 
+        async def iter_source_points(collection_name, src, chat_id=None, with_vectors=True, page_size=None):
+            if point_ids:
+                yield [_Point(pid, f"content {pid}", source) for pid in point_ids]
+
         async def purge(src, collection_name, chat_id=None, phase=None):
             events.append(("purge", src, collection_name, chat_id))
             handler._drop_source_tasks(src, chat_id)
             return len(point_ids)
 
         handler.get_source_points = get_source_points
+        handler.iter_source_points = iter_source_points
         handler.purge_source_graph_artifacts = purge
 
     async def test_finished_before_prune_still_contributes():
