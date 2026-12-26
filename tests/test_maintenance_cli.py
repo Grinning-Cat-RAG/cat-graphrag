@@ -105,7 +105,11 @@ if __name__ == "__main__":
         assert code == 1, lines
         assert lines_with(lines, "source=lost.pdf", "detail=source-not-kept"), lines
         assert lines_with(lines, "op=reingest", "result=fail"), lines
-        assert await w.row("lost.pdf") == before, "a source that cannot be reingested was touched"
+        after = await w.row("lost.pdf")
+        assert after["status"] == "error" and after["error"] == "File lost, please upload it again", after
+        assert after["completed_phases"] == before["completed_phases"], (
+            "the phases of a source that cannot be reingested were touched"
+        )
         assert w.store.scoped_doc_ids("lost.pdf", gf.DECLARATIVE, None) == docs_before
         assert (await w.row("a.pdf"))["status"] == "completed"
         assert not await crud_ingestions.is_in_maintenance(w.agent)
@@ -294,10 +298,14 @@ if __name__ == "__main__":
         assert code == 1, lines
         assert lines_with(lines, "source=cloud.pdf", "detail=source-not-kept"), lines
         assert w.store.wipes == 1 and w.graph_ok("a.pdf")
-        assert await w.row("cloud.pdf") is None
+        row = await w.row("cloud.pdf")
+        assert row is not None and row["status"] == "error" and row["error"] == "File lost, please upload it again", row
         assert w.store.scoped_doc_ids("cloud.pdf", gf.DECLARATIVE, None), "its points must stay"
+        # a legacy source without a row and without kept bytes: --reembed reports it source-not-kept
+        await w.legacy("cloud2.pdf", ["Erin met Frank"])
+        w.kept.discard((None, "cloud2.pdf"))
         code, lines = await cli("--agent", w.agent, "--reembed", "--yes")
-        assert code == 1 and lines_with(lines, "source=cloud.pdf", "detail=source-not-kept"), lines
+        assert code == 1 and lines_with(lines, "source=cloud2.pdf", "detail=source-not-kept"), lines
 
     async def test_graph_reset_precedes_the_wipe():
         """A --graph dying in its wipe leaves the sources stale: the automatic resume rebuilds them."""

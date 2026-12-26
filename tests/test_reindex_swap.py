@@ -154,6 +154,11 @@ def _install_cat_stub():
         return await _asyncio.get_running_loop().run_in_executor(None, _functools.partial(func, *args, **kwargs))
 
     rabbit_hole_mod.run_in_ingestion_executor = _run_in_ingestion_executor
+    batching_mod = types.ModuleType("cat.rabbit_hole.batching")
+    batching_mod.point_batch_size = lambda: 256
+    batching_mod.embed_batch_size = lambda: 64
+    rabbit_hole_mod.batching = batching_mod
+    sys.modules["cat.rabbit_hole.batching"] = batching_mod
     sys.modules["cat.rabbit_hole"] = rabbit_hole_mod
 
     looking = types.ModuleType("cat.looking_glass")
@@ -376,6 +381,9 @@ class _FakeResult:
 
     async def single(self):
         return self._records[0] if self._records else None
+
+    async def consume(self):
+        return None
 
 
 class _FakeSession:

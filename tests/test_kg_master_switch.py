@@ -537,6 +537,19 @@ def test_recompute_runs_when_kg_off():
     }
     handler._get_session = lambda: _FakeSession([doc])
 
+    async def sources(collection_name, limit=None, offset=None):
+        return ([("file.pdf", None)] if collection_name == "declarative" and offset is None else []), None
+
+    async def prefix(collection_name, source, chat_id=None, max_chars=12000):
+        return [types.SimpleNamespace(
+            id="doc1",
+            payload={"id": "doc1", "page_content": doc["content"], "metadata": {"source": "file.pdf"}},
+            vector=[],
+        )]
+
+    handler.get_all_tenant_sources = sources
+    handler.select_source_text_prefix = prefix
+
     with patch.object(
         type(handler), "_extract_concept_relations", new=AsyncMock()
     ) as extract:

@@ -264,6 +264,27 @@ class FakeGraphStore:
             ]
             return points, (str(skip + len(chosen)) if limit and len(chosen) == page else None)
 
+        async def get_all_tenant_sources(collection_name, limit=None, offset=None):
+            # the lightweight paged source listing (the GraphRAG handler's contract)
+            pairs = []
+            seen = set()
+            for d in sorted(store.docs):
+                doc = store.docs[d]
+                if doc["collection"] != collection_name:
+                    continue
+                source = doc["metadata"].get("source")
+                if not source:
+                    continue
+                key = (source, doc["metadata"].get("chat_id"))
+                if key not in seen:
+                    seen.add(key)
+                    pairs.append(key)
+            skip = int(offset) if offset and str(offset).isdigit() else 0
+            if limit is None:
+                return pairs[skip:], None
+            page = pairs[skip:skip + limit]
+            return page, (str(skip + len(page)) if len(page) == limit else None)
+
         async def create_similarity(point_id, vector, collection_name):
             if point_id in store.docs:
                 store.similar.add(point_id)
@@ -508,6 +529,7 @@ class FakeGraphStore:
         handler._flip_concept_gen = flip_concept_gen
         handler._gc_stale_concept_nodes = gc_stale_concept_nodes
         handler.get_all_tenant_points = get_all_tenant_points
+        handler.get_all_tenant_sources = get_all_tenant_sources
         handler._create_similarity_relationships = create_similarity
         handler._extract_document_graph = extract
         handler._write_source_graph = write_source_graph
@@ -695,6 +717,8 @@ class FakeRabbitHole:
 class FakeFileManager:
     """The uploaded files the core reads back: the bytes of a source exist iff ``(chat_id, name)`` is kept."""
 
+    _root_dir = "/fake"
+
     def __init__(self, kept):
         self.kept = kept  # set of (chat_id, name)
 
@@ -702,6 +726,23 @@ class FakeFileManager:
         parts = folder.split("/", 1)
         chat_id = parts[1] if len(parts) > 1 else None
         return b"bytes" if (chat_id, name) in self.kept else None
+
+    def file_exists(self, filename, remote_root_dir=None):
+        """Existence-only check used by ``chunks.source_bytes_kept`` (no byte read)."""
+        folder = remote_root_dir or ""
+        parts = folder.split("/", 1)
+        chat_id = parts[1] if len(parts) > 1 else None
+        if filename.startswith(".rabbithole/"):
+            # the kept copy of the source bytes: the fake tracks the source by name, not by sha
+            return False
+        return (chat_id, filename) in self.kept
+
+    def _list_files(self, remote_root_dir):
+        """No stored image/page artifacts in the fake (``chunks._list_names``)."""
+        return []
+
+    def remove_file(self, file_path):
+        return True
 
 
 def core_rabbit_hole(files, point_struct):

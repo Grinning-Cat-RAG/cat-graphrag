@@ -153,6 +153,13 @@ def _point_batch_size() -> int:
     return point_batch_size()
 
 
+def _embed_batch_size() -> int:
+    """The core's configured embed batch size (``CAT_INGESTION_EMBED_BATCH_SIZE``, default 64)."""
+    from cat.rabbit_hole.batching import embed_batch_size
+
+    return embed_batch_size()
+
+
 async def _result_rows(result: Any) -> List[Dict[str, Any]]:
     """Consume a Neo4j result as a list of records (tolerant of the standalone harness fakes)."""
     data = getattr(result, "data", None)
@@ -832,37 +839,28 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
 
         Called when an embedder change is detected — all existing embeddings
         are stale and must be discarded before the indexes are rebuilt.
+
+        Every bulk DELETE runs in batched server-side transactions
+        (``CALL (...) { ... } IN TRANSACTIONS OF 5000 ROWS``, the same pattern
+        as ``wipe_tenant_graph``): a large tenant exceeds the transaction memory
+        of Neo4j in a single one. ``session`` MUST be an auto-commit session
+        (``_get_session()``): ``IN TRANSACTIONS`` cannot be nested inside an
+        explicit transaction (``execute_write``).
         """
-        await session.run(
-            """
-            MATCH (c:Collection {tenant_id: $tenant_id})<-[:BELONGS_TO]-(d:Document)
-            DETACH DELETE d
-            """,
-            tenant_id=self.agent_id,
-        )
-        await session.run(
-            """
-            MATCH (c:Collection {tenant_id: $tenant_id})
-            DETACH DELETE c
-            """,
-            tenant_id=self.agent_id,
-        )
-        await session.run(
-            """
-            MATCH (e:Entity {tenant_id: $tenant_id})
-            WHERE NOT (e)<-[:MENTIONS]-()
-            DETACH DELETE e
-            """,
-            tenant_id=self.agent_id,
-        )
-        await session.run(
-            """
-            MATCH (sf:SourceFile {tenant_id: $tenant_id})
-            WHERE NOT (sf)<-[:PART_OF]-()
-            DETACH DELETE sf
-            """,
-            tenant_id=self.agent_id,
-        )
+        statements = [
+            "MATCH (c:Collection {tenant_id: $tenant_id})<-[:BELONGS_TO]-(d:Document) "
+            "CALL (d) { DETACH DELETE d } IN TRANSACTIONS OF 5000 ROWS",
+            "MATCH (c:Collection {tenant_id: $tenant_id}) "
+            "CALL (c) { DETACH DELETE c } IN TRANSACTIONS OF 5000 ROWS",
+            "MATCH (e:Entity {tenant_id: $tenant_id}) WHERE NOT (e)<-[:MENTIONS]-() "
+            "CALL (e) { DETACH DELETE e } IN TRANSACTIONS OF 5000 ROWS",
+            "MATCH (sf:SourceFile {tenant_id: $tenant_id}) WHERE NOT (sf)<-[:PART_OF]-() "
+            "CALL (sf) { DETACH DELETE sf } IN TRANSACTIONS OF 5000 ROWS",
+        ]
+        for statement in statements:
+            await (
+                await session.run(cast(LiteralString, statement), tenant_id=self.agent_id)
+            ).consume()
         log.info(f"[GraphRAG] Tenant data wiped for agent_id={self.agent_id}")
 
     async def _ensure_vector_index_in_session(self, session, index_name: str, embedding_prop: str, vector_dimensions: int, node_label: str = "Document") -> None:
@@ -974,46 +972,59 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         so other agents' graphs and indexes are never touched. The agent's old
         index is dropped unconditionally: it carries the same tenant token and
         generation and cannot collide with another agent.
+
+        The bulk DELETE/REMOVE statements run in batched server-side
+        transactions (``CALL (...) { ... } IN TRANSACTIONS OF 5000 ROWS``, the
+        same pattern as ``wipe_tenant_graph``): a large tenant exceeds the
+        transaction memory of Neo4j in a single one.
         """
         names = self._versioned_names(gen, tenant_id)
         async with self._get_session() as session:
-            await session.run(cast(LiteralString, f"DROP INDEX {names['index']} IF EXISTS"))
-            await session.run(
-                cast(LiteralString, f"DROP INDEX {names['entity_index']} IF EXISTS")
-            )
+            await (
+                await session.run(cast(LiteralString, f"DROP INDEX {names['index']} IF EXISTS"))
+            ).consume()
+            await (
+                await session.run(cast(LiteralString, f"DROP INDEX {names['entity_index']} IF EXISTS"))
+            ).consume()
             # Delete the old SIMILAR_TO edges (both endpoints tenant-filtered).
-            await session.run(
-                cast(
-                    LiteralString,
-                    f"""
-                    MATCH (a:Document {{tenant_id: $tenant_id}})-[r:{names['relation']}]-(b:Document {{tenant_id: $tenant_id}})
-                    DELETE r
-                    """,
-                ),
-                tenant_id=tenant_id,
-            )
+            await (
+                await session.run(
+                    cast(
+                        LiteralString,
+                        f"""
+                        MATCH (a:Document {{tenant_id: $tenant_id}})-[r:{names['relation']}]-(b:Document {{tenant_id: $tenant_id}})
+                        CALL (r) {{ DELETE r }} IN TRANSACTIONS OF 5000 ROWS
+                        """,
+                    ),
+                    tenant_id=tenant_id,
+                )
+            ).consume()
             # Remove the old embedding property from every tenant Document.
-            await session.run(
-                cast(
-                    LiteralString,
-                    f"""
-                    MATCH (d:Document {{tenant_id: $tenant_id}})
-                    REMOVE d.{names['embedding_prop']}
-                    """,
-                ),
-                tenant_id=tenant_id,
-            )
+            await (
+                await session.run(
+                    cast(
+                        LiteralString,
+                        f"""
+                        MATCH (d:Document {{tenant_id: $tenant_id}})
+                        CALL (d) {{ REMOVE d.{names['embedding_prop']} }} IN TRANSACTIONS OF 5000 ROWS
+                        """,
+                    ),
+                    tenant_id=tenant_id,
+                )
+            ).consume()
             # Remove the old entity embedding property from every tenant Entity.
-            await session.run(
-                cast(
-                    LiteralString,
-                    f"""
-                    MATCH (e:Entity {{tenant_id: $tenant_id}})
-                    REMOVE e.{names['entity_embedding_prop']}
-                    """,
-                ),
-                tenant_id=tenant_id,
-            )
+            await (
+                await session.run(
+                    cast(
+                        LiteralString,
+                        f"""
+                        MATCH (e:Entity {{tenant_id: $tenant_id}})
+                        CALL (e) {{ REMOVE e.{names['entity_embedding_prop']} }} IN TRANSACTIONS OF 5000 ROWS
+                        """,
+                    ),
+                    tenant_id=tenant_id,
+                )
+            ).consume()
 
     async def reembed_tenant(self, tenant_id: str, new_embedder) -> None:
         """Seamless shadow-swap of the tenant's embedding generation (P4, todo 12).
@@ -1050,31 +1061,153 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 await self._reembed_tenant_impl(tenant_id, new_embedder)
 
     async def _reembed_tenant_impl(self, tenant_id: str, new_embedder) -> None:
-        """The shadow-build -> flip -> GC sequence, run under the migration lock."""
+        """The shadow-build -> flip -> GC sequence, run under the migration lock.
+
+        The tenant's Documents are keyset-paged (``d.id > $last_id ORDER BY d.id
+        LIMIT $batch``, ``batch=point_batch_size()``); each page's contents are
+        embedded in slices of at most ``embed_batch_size()`` texts and each
+        slice is written under the tenant write lock (the embedder calls stay
+        OUTSIDE the lock, as the lock scope requires). Similarity edges are
+        created per written doc; the epoch flip and the old-generation GC run
+        once at the end under the lock.
+        """
         old_gen = await self._read_generation(tenant_id)
         new_gen = self._next_generation(old_gen)
         new_names = self._versioned_names(new_gen, tenant_id)
         old_names = self._versioned_names(old_gen, tenant_id)
 
         # ── Phase A: shadow-build the new generation ─────────────────────
-        # 1. Read every stored Document of the tenant (with its collection).
-        async with self._get_session() as session:
-            result = await session.run(
-                cast(
-                    LiteralString,
-                    """
-                    MATCH (d:Document {tenant_id: $tenant_id})-[:BELONGS_TO]->(c:Collection)
-                    RETURN d.id AS id, d.content AS content, c.name AS collection_name
-                    """,
-                ),
-                tenant_id=tenant_id,
-            )
-            docs = [
-                (record["id"], record["content"] or "", record["collection_name"])
-                async for record in result
-            ]
+        # 1. Keyset-page the tenant's stored Documents (with their collection).
+        from cat.rabbit_hole import run_in_ingestion_executor
 
-        if not docs:
+        batch_size = _point_batch_size()
+        embed_size = _embed_batch_size()
+        last_id: Optional[str] = None
+        any_docs = False
+        index_ensured = False
+        entity_carried = False
+        reembedded_count = 0
+
+        while True:
+            async with self._get_session() as session:
+                result = await session.run(
+                    cast(
+                        LiteralString,
+                        """
+                        MATCH (d:Document {tenant_id: $tenant_id})-[:BELONGS_TO]->(c:Collection)
+                        WHERE d.id IS NOT NULL AND ($last_id IS NULL OR d.id > $last_id)
+                        RETURN d.id AS id, d.content AS content, c.name AS collection_name
+                        ORDER BY d.id
+                        LIMIT $batch
+                        """,
+                    ),
+                    tenant_id=tenant_id,
+                    last_id=last_id,
+                    batch=batch_size,
+                )
+                docs = [
+                    (record["id"], record["content"] or "", record["collection_name"])
+                    async for record in result
+                ]
+            if not docs:
+                break
+            any_docs = True
+
+            # 2. Re-embed the page's contents in slices of embed_batch_size(),
+            #    on the core's ingestion lane (bulk background work, never the
+            #    chats' threads). LOCK SCOPE: the embedding runs OUTSIDE the
+            #    tenant write lock. The lock covers only the Neo4j writes below
+            #    — holding it across the embedder call made other writers wait
+            #    minutes and abort.
+            for start in range(0, len(docs), embed_size):
+                slice_docs = docs[start:start + embed_size]
+                contents = [content for _, content, _ in slice_docs]
+                vectors = await run_in_ingestion_executor(
+                    new_embedder.embed_documents, contents
+                )
+
+                # 3. Write embedding_{new_gen} on the slice's Documents.
+                payload = []
+                valid_pairs = []
+                for (doc_id, _, collection_name), vector in zip(slice_docs, vectors):
+                    if self._is_valid_vector(vector):
+                        payload.append({"id": doc_id, "vector": vector})
+                        valid_pairs.append((doc_id, vector, collection_name))
+                    else:
+                        log.warning(
+                            f"[GraphRAG] Skipping re-embed for {doc_id}: "
+                            "zero or non-finite vector"
+                        )
+                reembedded_count += len(payload)
+
+                async with acquire_tenant_write_lock(
+                    self, tenant_id, "_reembed_tenant_impl"
+                ):
+                    if payload:
+                        async with self._get_session() as session:
+                            await session.run(
+                                cast(
+                                    LiteralString,
+                                    f"""
+                                    UNWIND $docs AS d
+                                    MATCH (doc:Document {{id: d.id, tenant_id: $tenant_id}})
+                                    SET doc.{new_names["embedding_prop"]} = d.vector
+                                    """,
+                                ),
+                                docs=payload,
+                                tenant_id=tenant_id,
+                            )
+
+                    if not index_ensured:
+                        # 4. Create the new vector index at the new embedder's dimensions.
+                        async with self._get_session() as session:
+                            await self._ensure_vector_index_in_session(
+                                session,
+                                new_names["index"],
+                                new_names["embedding_prop"],
+                                new_embedder.size,
+                            )
+                        index_ensured = True
+
+                    if not entity_carried:
+                        # 4b. Entity embeddings: doc embeddings are recomputed above, but entity
+                        #     embeddings are NOT recomputed on a swap — carry them forward from
+                        #     the old generation into the new one (same vectors, new property),
+                        #     and create the new entity vector index.
+                        async with self._get_session() as session:
+                            await session.run(
+                                cast(
+                                    LiteralString,
+                                    f"""
+                                    MATCH (e:Entity {{tenant_id: $tenant_id}})
+                                    WHERE e.{old_names["entity_embedding_prop"]} IS NOT NULL
+                                    SET e.{new_names["entity_embedding_prop"]} =
+                                        e.{old_names["entity_embedding_prop"]}
+                                    """,
+                                ),
+                                tenant_id=tenant_id,
+                            )
+                            await self._ensure_vector_index_in_session(
+                                session,
+                                new_names["entity_index"],
+                                new_names["entity_embedding_prop"],
+                                new_embedder.size,
+                                node_label="Entity",
+                            )
+                        entity_carried = True
+
+                    # 5. Recompute SIMILAR_TO_{new_gen} from the new vectors (mirrors
+                    #    _create_similarity_relationships against the new index/relation).
+                    for doc_id, vector, collection_name in valid_pairs:
+                        await self._create_similarity_relationships_for_gen(
+                            doc_id, vector, collection_name, new_gen, tenant_id
+                        )
+
+            if len(docs) < batch_size:
+                break
+            last_id = docs[-1][0]
+
+        if not any_docs:
             # Nothing to re-embed — still flip + GC so the schema stays
             # consistent for the tenant. LOCK SCOPE: only these Neo4j writes
             # run under the tenant write lock.
@@ -1089,86 +1222,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             )
             return
 
-        # 2. Re-embed all contents with the new embedder, on the core's
-        # ingestion lane (bulk background work, never the chats' threads).
-        # LOCK SCOPE: the embedding runs OUTSIDE the tenant write lock. The
-        # lock covers only the Neo4j writes below — holding it across the
-        # embedder call made other writers wait minutes and abort.
-        from cat.rabbit_hole import run_in_ingestion_executor
-
-        contents = [content for _, content, _ in docs]
-        vectors = await run_in_ingestion_executor(new_embedder.embed_documents, contents)
-
-        # 3. Write embedding_{new_gen} on each Document (single batch UNWIND).
-        payload = []
-        valid_pairs = []
-        for (doc_id, _, collection_name), vector in zip(docs, vectors):
-            if self._is_valid_vector(vector):
-                payload.append({"id": doc_id, "vector": vector})
-                valid_pairs.append((doc_id, vector, collection_name))
-            else:
-                log.warning(
-                    f"[GraphRAG] Skipping re-embed for {doc_id}: "
-                    "zero or non-finite vector"
-                )
-
         async with acquire_tenant_write_lock(self, tenant_id, "_reembed_tenant_impl"):
-            if payload:
-                async with self._get_session() as session:
-                    await session.run(
-                        cast(
-                            LiteralString,
-                            f"""
-                            UNWIND $docs AS d
-                            MATCH (doc:Document {{id: d.id, tenant_id: $tenant_id}})
-                            SET doc.{new_names["embedding_prop"]} = d.vector
-                            """,
-                        ),
-                        docs=payload,
-                        tenant_id=tenant_id,
-                    )
-
-            # 4. Create the new vector index at the new embedder's dimensions.
-            async with self._get_session() as session:
-                await self._ensure_vector_index_in_session(
-                    session,
-                    new_names["index"],
-                    new_names["embedding_prop"],
-                    new_embedder.size,
-                )
-
-            # 4b. Entity embeddings: doc embeddings are recomputed above, but entity
-            #     embeddings are NOT recomputed on a swap — carry them forward from
-            #     the old generation into the new one (same vectors, new property),
-            #     and create the new entity vector index.
-            async with self._get_session() as session:
-                await session.run(
-                    cast(
-                        LiteralString,
-                        f"""
-                        MATCH (e:Entity {{tenant_id: $tenant_id}})
-                        WHERE e.{old_names["entity_embedding_prop"]} IS NOT NULL
-                        SET e.{new_names["entity_embedding_prop"]} =
-                            e.{old_names["entity_embedding_prop"]}
-                        """,
-                    ),
-                    tenant_id=tenant_id,
-                )
-                await self._ensure_vector_index_in_session(
-                    session,
-                    new_names["entity_index"],
-                    new_names["entity_embedding_prop"],
-                    new_embedder.size,
-                    node_label="Entity",
-                )
-
-            # 5. Recompute SIMILAR_TO_{new_gen} from the new vectors (mirrors
-            #    _create_similarity_relationships against the new index/relation).
-            for doc_id, vector, collection_name in valid_pairs:
-                await self._create_similarity_relationships_for_gen(
-                    doc_id, vector, collection_name, new_gen, tenant_id
-                )
-
             # ── Phase B: flip the epoch (single atomic write) ────────────────
             await self._set_generation(tenant_id, new_gen)
 
@@ -1177,7 +1231,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
 
         log.info(
             f"[GraphRAG] Seamless re-embed swap for tenant_id={tenant_id}: "
-            f"{old_gen} -> {new_gen} ({len(payload)} documents re-embedded)"
+            f"{old_gen} -> {new_gen} ({reembedded_count} documents re-embedded)"
         )
 
     async def initialize(self, embedder_name: str, embedder_size: int):
@@ -1894,36 +1948,21 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 return
             offset = next_offset
 
-    async def select_source_text_prefix(
-        self,
-        collection_name: str,
-        source: str,
-        chat_id: Optional[str] = None,
-        max_chars: int = 12000,
+    async def _select_text_prefix_from_pages(
+        self, pages_factory, max_chars: int = 12000
     ) -> List[PointStruct]:
-        """The ordered prefix of a source's stored points that feeds the LLM concept extraction.
+        """Two-pass paged selector over an async page factory.
 
-        Two-pass paged selector (no vectors, no all-source content in RAM):
-
-        1. pass 1 pages ``iter_source_points(..., with_vectors=False)`` and applies the exact
-           content+metadata filters of ``_select_extraction_text_points`` per point, keeping only
-           ``(order_key, arrival_index, point_id, content_len)`` for each eligible point (the page
-           content is released with the page); it sorts with the same ordering (``start_index``
-           else ``chunk_index``, unpositioned after positioned, arrival tie-break) and selects the
-           ordered ids until the accumulated content length exceeds ``max_chars`` (the crossing
-           chunk is included, then selection stops — the same cutoff as the previous all-at-once
-           loop);
-        2. pass 2 pages the source again and collects ``page_content`` + metadata only for the
-           selected ids, stopping once all were found.
-
-        Returns lightweight ``PointStruct``s (``vector=[]``, payload ``{id, page_content,
-        metadata}``) in the selected order.
+        The exact selection/order/cutoff of ``select_source_text_prefix``: pass 1 keeps only
+        ``(order_key, arrival_index, point_id, content_len)`` per eligible point and selects the
+        ordered ids until the accumulated content length exceeds ``max_chars`` (the crossing chunk
+        is included, then selection stops); pass 2 collects ``page_content`` + metadata only for
+        the selected ids, stopping once all were found. ``pages_factory()`` returns a fresh async
+        iterator of point pages for each pass.
         """
         entries: List[Tuple[Tuple[bool, Any], int, Any, int]] = []
         arrival = 0
-        async for page in self.iter_source_points(
-            collection_name, source, chat_id, with_vectors=False
-        ):
+        async for page in pages_factory():
             for point in page:
                 content, metadata = self._point_content_and_metadata(point)
                 if self._is_extraction_text_point(content, metadata):
@@ -1956,7 +1995,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         }
         collected: List[Optional[Tuple[Any, str, Dict[str, Any]]]] = [None] * len(selected)
         arrival = 0
-        pages = self.iter_source_points(collection_name, source, chat_id, with_vectors=False)
+        pages = pages_factory()
         try:
             async for page in pages:
                 for point in page:
@@ -1984,6 +2023,155 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             if item is not None
             for point_id, content, metadata in (item,)
         ]
+
+    async def select_source_text_prefix(
+        self,
+        collection_name: str,
+        source: str,
+        chat_id: Optional[str] = None,
+        max_chars: int = 12000,
+    ) -> List[PointStruct]:
+        """The ordered prefix of a source's stored points that feeds the LLM concept extraction.
+
+        Two-pass paged selector (no vectors, no all-source content in RAM):
+
+        1. pass 1 pages ``iter_source_points(..., with_vectors=False)`` and applies the exact
+           content+metadata filters of ``_select_extraction_text_points`` per point, keeping only
+           ``(order_key, arrival_index, point_id, content_len)`` for each eligible point (the page
+           content is released with the page); it sorts with the same ordering (``start_index``
+           else ``chunk_index``, unpositioned after positioned, arrival tie-break) and selects the
+           ordered ids until the accumulated content length exceeds ``max_chars`` (the crossing
+           chunk is included, then selection stops — the same cutoff as the previous all-at-once
+           loop);
+        2. pass 2 pages the source again and collects ``page_content`` + metadata only for the
+           selected ids, stopping once all were found.
+
+        Returns lightweight ``PointStruct``s (``vector=[]``, payload ``{id, page_content,
+        metadata}``) in the selected order.
+        """
+        return await self._select_text_prefix_from_pages(
+            lambda: self.iter_source_points(collection_name, source, chat_id, with_vectors=False),
+            max_chars,
+        )
+
+    async def _sourceless_chat_ids(self, collection_name: str) -> List[Optional[str]]:
+        """The distinct chat ids of the collection's documents that carry no source metadata.
+
+        Keyset-paged (``d.id > $last_id ORDER BY d.id LIMIT $batch``) so a tenant with many
+        sourceless documents is never loaded at once; the metadata is parsed client-side and a
+        document with a truthy ``source`` is skipped (tolerant of fakes that ignore the filter).
+        """
+        chat_ids: List[Optional[str]] = []
+        seen: set = set()
+        last_id: Optional[str] = None
+        batch = _point_batch_size()
+        while True:
+            query = """
+            MATCH (c:Collection {name: $collection_name, tenant_id: $tenant_id})<-[:BELONGS_TO]-(d:Document)
+            WHERE d.tenant_id = $tenant_id
+              AND d.id IS NOT NULL
+              AND (d.metadata IS NULL
+                   OR NOT (d.metadata CONTAINS '"source"')
+                   OR d.metadata CONTAINS '"source": null'
+                   OR d.metadata CONTAINS '"source": ""')
+              AND ($last_id IS NULL OR d.id > $last_id)
+            RETURN d.id AS id, d.metadata AS metadata
+            ORDER BY d.id
+            LIMIT $batch
+            """
+            async with self._get_session() as session:
+                result = await session.run(
+                    cast(LiteralString, query),
+                    tenant_id=self.agent_id,
+                    collection_name=collection_name,
+                    last_id=last_id,
+                    batch=batch,
+                )
+                rows = await _result_rows(result)
+            if not rows:
+                break
+            for row in rows:
+                meta = _stored_metadata(row.get("metadata"))
+                if meta.get("source"):
+                    continue
+                chat_id = meta.get("chat_id")
+                if chat_id not in seen:
+                    seen.add(chat_id)
+                    chat_ids.append(chat_id)
+            if len(rows) < batch:
+                break
+            last_id = rows[-1]["id"]
+        return chat_ids
+
+    async def _iter_sourceless_points(
+        self,
+        collection_name: str,
+        chat_id: Optional[str] = None,
+        page_size: Optional[int] = None,
+    ):
+        """Yield the stored points of ``collection_name`` that carry no source metadata, page by page.
+
+        Keyset-paged (``d.id > $last_id ORDER BY d.id LIMIT $batch``) and filtered by ``chat_id``
+        (``None``: documents without a chat id); the metadata is parsed client-side and a document
+        with a truthy ``source`` or another chat id is skipped (tolerant of fakes).
+        """
+        limit = page_size or _point_batch_size()
+        last_id: Optional[str] = None
+        while True:
+            params: Dict[str, Any] = {
+                "tenant_id": self.agent_id,
+                "collection_name": collection_name,
+                "last_id": last_id,
+                "batch": limit,
+            }
+            if chat_id is not None:
+                chat_clause = "AND d.metadata CONTAINS $chat_frag"
+                params["chat_frag"] = f'"chat_id": {json.dumps(chat_id)}'
+            else:
+                chat_clause = (
+                    "AND (d.metadata IS NULL OR NOT (d.metadata CONTAINS '\"chat_id\"') "
+                    "OR d.metadata CONTAINS '\"chat_id\": null')"
+                )
+            query = f"""
+            MATCH (c:Collection {{name: $collection_name, tenant_id: $tenant_id}})<-[:BELONGS_TO]-(d:Document)
+            WHERE d.tenant_id = $tenant_id
+              AND d.id IS NOT NULL
+              AND (d.metadata IS NULL
+                   OR NOT (d.metadata CONTAINS '"source"')
+                   OR d.metadata CONTAINS '"source": null'
+                   OR d.metadata CONTAINS '"source": ""')
+              {chat_clause}
+              AND ($last_id IS NULL OR d.id > $last_id)
+            RETURN d.id AS id, d.content AS content, d.metadata AS metadata
+            ORDER BY d.id
+            LIMIT $batch
+            """
+            async with self._get_session() as session:
+                result = await session.run(cast(LiteralString, query), **params)
+                rows = await _result_rows(result)
+            if not rows:
+                return
+            points = []
+            for row in rows:
+                meta = _stored_metadata(row.get("metadata"))
+                if meta.get("source") or meta.get("chat_id") != chat_id:
+                    continue
+                points.append(
+                    Record(
+                        id=row["id"],
+                        payload={
+                            "id": row["id"],
+                            "page_content": row.get("content") or "",
+                            "metadata": meta,
+                        },
+                        vector=None,
+                    )
+                )
+            if points:
+                yield points
+            if len(rows) < limit:
+                return
+            last_id = rows[-1]["id"]
 
     @staticmethod
     def _task_point_id(task: asyncio.Task) -> Optional[str]:
@@ -3369,6 +3557,12 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         terms, delete MENTIONS edges to Technology entities that are no longer
         matched, and prune Technology Entity nodes that lost their last MENTION.
 
+        The tenant's Documents are keyset-paged (``d.id > $last_id ORDER BY d.id
+        LIMIT $batch``, ``batch=point_batch_size()``): each page's regex terms
+        and entity/mention reconcile queries run in one transaction per page
+        (the metadata merge is an idempotent union/max and the stale-mention
+        removal is per-document), then the orphan cleanup runs once at the end.
+
         Graph-only: no re-ingest, no re-embed, no full wipe. Idempotent —
         re-running with the same patterns is a no-op. All queries are filtered
         by ``tenant_id`` so other agents' graphs are never touched.
@@ -3384,89 +3578,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         if tenant_id == self.agent_id and (gen != self._generation or not self._names):
             self._rebuild_for_generation(gen, tenant_id)
 
-        # 1. Fetch every stored Document of this tenant (content = page_content).
-        async with self._neo4j_write_semaphore:
-            async with self._get_session() as session:
-                result = await session.run(
-                    cast(
-                        LiteralString,
-                        """
-                        MATCH (d:Document {tenant_id: $tenant_id})
-                        RETURN d.id AS id, d.content AS content
-                        """,
-                    ),
-                    tenant_id=tenant_id,
-                )
-                docs = [
-                    (record["id"], record["content"] or "")
-                    async for record in result
-                ]
-
-        if not docs:
-            return
-
-        # 2. Re-run the regex technology extraction per document (no spaCy).
-        #    Terms are deduplicated per doc (a term may match several patterns).
-        doc_terms: Dict[str, List[str]] = {}
-        for doc_id, content in docs:
-            seen: set = set()
-            unique: List[str] = []
-            for term in self._entity_extractor.extract_technologies_regex(content):
-                # Fully-normalized name (lower + strip + leading-article strip):
-                # the EXACT string the name-only entity hash is computed over,
-                # so the stored `name` always equals the identity input.
-                name = _normalize_entity_name(term.name)
-                if name not in seen:
-                    seen.add(name)
-                    unique.append(name)
-            doc_terms[doc_id] = unique
-
-        # 3. Build batch payloads (entity nodes + MENTIONS edges + per-doc
-        #    current entity-id sets for stale-edge removal).
-        entities_batch: List[Dict] = []
-        mentions_batch: List[Dict] = []
-        doc_terms_payload: List[Dict] = []
-        entities_by_id: Dict[str, Dict] = {}
-        mentions_seen: set = set()
-        for doc_id, terms in doc_terms.items():
-            entity_ids: List[str] = []
-            for term in terms:
-                entity_id = self._entity_extractor.get_entity_hash(
-                    term, EntityType.TECHNOLOGY, tenant_id
-                )
-                entity_ids.append(entity_id)
-                entities_by_id.setdefault(entity_id, {
-                    "id":        entity_id,
-                    "name":      term,
-                    "type":      EntityType.TECHNOLOGY.value,
-                    # Serialise to JSON string: Neo4j does not support Map-type
-                    # node properties (only primitives / arrays are allowed).
-                    # Unified metadata shape (source_documents + confidence) —
-                    # merged with the node's existing metadata inside the write
-                    # transaction below (dedup union + running max confidence).
-                    "metadata":  json.dumps({
-                        "source_documents": [doc_id],
-                        "confidence": 0.85,
-                    }),
-                    "embedding": None,  # no re-embed during a terminology refresh
-                })
-                mention_key = (doc_id, entity_id)
-                if mention_key not in mentions_seen:
-                    mentions_seen.add(mention_key)
-                    mentions_batch.append({
-                        "doc_id":     doc_id,
-                        "entity_id":  entity_id,
-                        "confidence": 0.85,
-                    })
-            doc_terms_payload.append({
-                "doc_id":     doc_id,
-                "entity_ids": sorted(set(entity_ids)),
-            })
-
-        entities_batch = sorted(entities_by_id.values(), key=lambda e: e["id"])
-        mentions_batch.sort(key=lambda m: (m["doc_id"], m["entity_id"]))
-
-        # 4. Write in a single managed write transaction (auto-retried by the
+        # 4. Write in a managed write transaction per page (auto-retried by the
         #    driver on TransientError), capped by the shared write semaphore.
         batch_entity_query = f"""
         UNWIND $entities AS ent
@@ -3540,74 +3652,200 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         DETACH DELETE e
         """
 
-        async def _write_refresh(tx):
-            if entities_batch:
-                # Metadata accumulation (same in-tx pattern as the extractor
-                # path): read the nodes' current metadata, merge each fresh
-                # per-document contribution (source_documents dedup union +
-                # running max confidence) and write the merged JSON back in the
-                # batch MERGE below.
-                existing_metadata: Dict[str, str] = {}
-                result = await tx.run(
-                    cast(
-                        LiteralString,
-                        """
-                        UNWIND $ids AS eid
-                        MATCH (e:Entity {id: eid, tenant_id: $tenant_id})
-                        RETURN e.id AS id, e.metadata AS metadata
-                        """,
-                    ),
-                    ids=[ent["id"] for ent in entities_batch],
-                    tenant_id=tenant_id,
-                )
-                async for record in result:
-                    existing_metadata[record["id"]] = record["metadata"]
-                for ent in entities_batch:
-                    ent["metadata"] = json.dumps(
-                        _merge_entity_metadata(
-                            existing_metadata.get(ent["id"]),
-                            json.loads(ent["metadata"]),
+        batch_size = _point_batch_size()
+        last_id: Optional[str] = None
+        any_docs = False
+        total_entities = 0
+        total_mentions = 0
+        # The all-at-once refresh contributed the FIRST document that mentioned
+        # an entity to its fresh metadata (``setdefault``); remember it across
+        # pages so the per-page metadata merges stay idempotent and converge to
+        # the same final metadata.
+        first_doc_by_entity: Dict[str, str] = {}
+
+        while True:
+            # 1. Keyset-page the tenant's stored Documents (content = page_content).
+            async with self._neo4j_write_semaphore:
+                async with self._get_session() as session:
+                    result = await session.run(
+                        cast(
+                            LiteralString,
+                            """
+                            MATCH (d:Document {tenant_id: $tenant_id})
+                            WHERE d.id IS NOT NULL AND ($last_id IS NULL OR d.id > $last_id)
+                            RETURN d.id AS id, d.content AS content
+                            ORDER BY d.id
+                            LIMIT $batch
+                            """,
+                        ),
+                        tenant_id=tenant_id,
+                        last_id=last_id,
+                        batch=batch_size,
+                    )
+                    docs = [
+                        (record["id"], record["content"] or "")
+                        async for record in result
+                    ]
+            if not docs:
+                break
+            any_docs = True
+
+            # 2. Re-run the regex technology extraction per document (no spaCy).
+            #    Terms are deduplicated per doc (a term may match several patterns).
+            doc_terms: Dict[str, List[str]] = {}
+            for doc_id, content in docs:
+                seen: set = set()
+                unique: List[str] = []
+                for term in self._entity_extractor.extract_technologies_regex(content):
+                    # Fully-normalized name (lower + strip + leading-article strip):
+                    # the EXACT string the name-only entity hash is computed over,
+                    # so the stored `name` always equals the identity input.
+                    name = _normalize_entity_name(term.name)
+                    if name not in seen:
+                        seen.add(name)
+                        unique.append(name)
+                doc_terms[doc_id] = unique
+
+            # 3. Build the page's batch payloads (entity nodes + MENTIONS edges +
+            #    per-doc current entity-id sets for stale-edge removal).
+            entities_batch: List[Dict] = []
+            mentions_batch: List[Dict] = []
+            doc_terms_payload: List[Dict] = []
+            entities_by_id: Dict[str, Dict] = {}
+            mentions_seen: set = set()
+            for doc_id, terms in doc_terms.items():
+                entity_ids: List[str] = []
+                for term in terms:
+                    entity_id = self._entity_extractor.get_entity_hash(
+                        term, EntityType.TECHNOLOGY, tenant_id
+                    )
+                    entity_ids.append(entity_id)
+                    first_doc = first_doc_by_entity.setdefault(entity_id, doc_id)
+                    entities_by_id.setdefault(entity_id, {
+                        "id":        entity_id,
+                        "name":      term,
+                        "type":      EntityType.TECHNOLOGY.value,
+                        # Serialise to JSON string: Neo4j does not support Map-type
+                        # node properties (only primitives / arrays are allowed).
+                        # Unified metadata shape (source_documents + confidence) —
+                        # merged with the node's existing metadata inside the write
+                        # transaction below (dedup union + running max confidence).
+                        "metadata":  json.dumps({
+                            "source_documents": [first_doc],
+                            "confidence": 0.85,
+                        }),
+                        "embedding": None,  # no re-embed during a terminology refresh
+                    })
+                    mention_key = (doc_id, entity_id)
+                    if mention_key not in mentions_seen:
+                        mentions_seen.add(mention_key)
+                        mentions_batch.append({
+                            "doc_id":     doc_id,
+                            "entity_id":  entity_id,
+                            "confidence": 0.85,
+                        })
+                doc_terms_payload.append({
+                    "doc_id":     doc_id,
+                    "entity_ids": sorted(set(entity_ids)),
+                })
+
+            entities_batch = sorted(entities_by_id.values(), key=lambda e: e["id"])
+            mentions_batch.sort(key=lambda m: (m["doc_id"], m["entity_id"]))
+
+            async def _write_page(
+                tx,
+                entities_batch=entities_batch,
+                mentions_batch=mentions_batch,
+                doc_terms_payload=doc_terms_payload,
+            ):
+                if entities_batch:
+                    # Metadata accumulation (same in-tx pattern as the extractor
+                    # path): read the nodes' current metadata, merge each fresh
+                    # per-document contribution (source_documents dedup union +
+                    # running max confidence) and write the merged JSON back in the
+                    # batch MERGE below.
+                    existing_metadata: Dict[str, str] = {}
+                    result = await tx.run(
+                        cast(
+                            LiteralString,
+                            """
+                            UNWIND $ids AS eid
+                            MATCH (e:Entity {id: eid, tenant_id: $tenant_id})
+                            RETURN e.id AS id, e.metadata AS metadata
+                            """,
+                        ),
+                        ids=[ent["id"] for ent in entities_batch],
+                        tenant_id=tenant_id,
+                    )
+                    async for record in result:
+                        existing_metadata[record["id"]] = record["metadata"]
+                    for ent in entities_batch:
+                        ent["metadata"] = json.dumps(
+                            _merge_entity_metadata(
+                                existing_metadata.get(ent["id"]),
+                                json.loads(ent["metadata"]),
+                            )
                         )
+                    await tx.run(
+                        cast(LiteralString, batch_entity_query),
+                        entities=entities_batch,
+                        tenant_id=tenant_id,
+                    )
+                if mentions_batch:
+                    await tx.run(
+                        cast(LiteralString, batch_mention_query),
+                        mentions=mentions_batch,
+                        tenant_id=tenant_id,
+                    )
+                    await tx.run(
+                        cast(LiteralString, batch_provenance_query),
+                        mentions=mentions_batch,
+                        tenant_id=tenant_id,
                     )
                 await tx.run(
-                    cast(LiteralString, batch_entity_query),
-                    entities=entities_batch,
+                    cast(LiteralString, delete_stale_mentions_query),
+                    doc_terms=doc_terms_payload,
                     tenant_id=tenant_id,
                 )
-            if mentions_batch:
-                await tx.run(
-                    cast(LiteralString, batch_mention_query),
-                    mentions=mentions_batch,
-                    tenant_id=tenant_id,
-                )
-                await tx.run(
-                    cast(LiteralString, batch_provenance_query),
-                    mentions=mentions_batch,
-                    tenant_id=tenant_id,
-                )
-            await tx.run(
-                cast(LiteralString, delete_stale_mentions_query),
-                doc_terms=doc_terms_payload,
-                tenant_id=tenant_id,
+
+            async def _write_all(_write_page=_write_page):
+                async with self._neo4j_write_semaphore:
+                    async with self._get_session() as session:
+                        await session.execute_write(_write_page)
+
+            await with_transient_retry(
+                _write_all,
+                operation=f"refresh technology entities for tenant {tenant_id}",
             )
+            total_entities += len(entities_batch)
+            total_mentions += len(mentions_batch)
+            if len(docs) < batch_size:
+                break
+            last_id = docs[-1][0]
+
+        if not any_docs:
+            return
+
+        # 5. Final orphan cleanup once, after every page was reconciled.
+        async def _prune_tx(tx):
             await tx.run(
                 cast(LiteralString, prune_orphan_tech_query),
                 tenant_id=tenant_id,
             )
 
-        async def _write_all():
+        async def _prune_all():
             async with self._neo4j_write_semaphore:
                 async with self._get_session() as session:
-                    await session.execute_write(_write_refresh)
+                    await session.execute_write(_prune_tx)
 
         await with_transient_retry(
-            _write_all,
+            _prune_all,
             operation=f"refresh technology entities for tenant {tenant_id}",
         )
 
         log.info(
             f"[GraphRAG] Refreshed Technology entities for tenant_id={tenant_id} "
-            f"({len(entities_batch)} entities, {len(mentions_batch)} mentions)"
+            f"({total_entities} entities, {total_mentions} mentions)"
         )
 
     @tenant_write_locked("recompute provenance")
@@ -3981,8 +4219,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         """How the graph of each source of a write gets built, by the source's state row (core
         ``cat.db.cruds.ingestions``):
 
-        - the source's ingestion is writing (row ``processing`` on the embedding phase): ``_ROUTE_PHASE``, the
-          extraction tasks the spaCy phase joins;
+        - the source's ingestion is writing (row ``processing`` or ``reindexing`` on the embedding phase):
+          ``_ROUTE_PHASE``, the extraction tasks the spaCy phase joins;
         - the source has a row but no ingestion runs (e.g. a cloned agent, completed or in error, a vector-database
           transfer): ``_ROUTE_RESUME``, its graph phases are made due and the plugin's worker reruns them through the
           core (the automatic resume covers a completed row if the pod dies first);
@@ -4007,7 +4245,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             row = await crud_ingestions.get_status(self.agent_id, key[1], key[0])
             if row is None:
                 routes[key] = _ROUTE_JOB
-            elif row.get("status") == "processing" and row.get("phase") == "embedding":
+            elif row.get("status") in ("processing", "reindexing") and row.get("phase") == "embedding":
                 routes[key] = _ROUTE_PHASE
             else:
                 routes[key] = _ROUTE_RESUME
@@ -7248,74 +7486,73 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         """Re-walk the tenant's stored Documents and re-extract concept
         relations from every source, tagging the writes with ``gen``.
 
-        Mirrors ``refresh_technology_entities`` step 1 (fetch every stored
-        Document of the tenant), groups them by ``metadata.source`` and feeds
-        each source's content to the existing ``_extract_concept_relations`` —
-        the LLM re-runs on the concatenated section texts and
-        ``_store_concept_relations`` tags the resulting nodes/edges with
-        ``gen``. After this completes, ``_flip_concept_gen`` deactivates every
-        OTHER generation. No re-ingest, no re-embed, no full wipe; every query
-        is tenant-scoped and the walk is serialized by the write semaphore.
+        Enumerates the tenant's sources per collection (DECLARATIVE and
+        EPISODIC) with the lightweight paged ``get_all_tenant_sources`` listing
+        (documents without a source are grouped under ``unknown`` as before,
+        documents without a chat under ``None``), processes one source at a
+        time through the two-pass paged ``select_source_text_prefix`` (<= 12k
+        chars, no all-tenant content in RAM) and feeds the selected prefix to
+        the existing ``_extract_concept_relations`` — the LLM re-runs on the
+        concatenated section texts and ``_store_concept_relations`` tags the
+        resulting nodes/edges with ``gen``. After this completes,
+        ``_flip_concept_gen`` deactivates every OTHER generation. No re-ingest,
+        no re-embed, no full wipe; every query is tenant-scoped and the walk is
+        serialized by the write semaphore.
         """
         if not self._enable_concept_relations:
             return
-        tenant_id = self.agent_id
         if gen is None:
             gen = await self._concept_fingerprint()
 
         await self._ensure_connected()
-        async with self._neo4j_write_semaphore:
-            async with self._get_session() as session:
-                result = await session.run(
-                    cast(
-                        LiteralString,
-                        "MATCH (d:Document {tenant_id: $tenant_id}) "
-                        "RETURN d.id AS id, d.content AS content, d.metadata AS metadata",
-                    ),
-                    tenant_id=tenant_id,
+        collections = [str(VectorMemoryType.DECLARATIVE), str(VectorMemoryType.EPISODIC)]
+        batch = _point_batch_size()
+        groups: Dict[Tuple[str, Optional[str], str], None] = {}
+        for collection in collections:
+            offset: Optional[str] = None
+            while True:
+                page, next_offset = await self.get_all_tenant_sources(
+                    collection, limit=batch, offset=offset
                 )
-                docs = [record async for record in result]
+                for source, chat_id in page:
+                    if source_group is not None and source != source_group:
+                        continue
+                    groups.setdefault((source, chat_id, collection), None)
+                if next_offset is None:
+                    break
+                offset = next_offset
+            if source_group is None or source_group == "unknown":
+                for chat_id in await self._sourceless_chat_ids(collection):
+                    groups.setdefault(("unknown", chat_id, collection), None)
 
-        by_source: Dict[Tuple[str, Optional[str]], List[Dict[str, Any]]] = {}
-        for doc in docs:
-            raw_meta = doc["metadata"]
-            try:
-                meta = (
-                    json.loads(raw_meta)
-                    if isinstance(raw_meta, str)
-                    else (raw_meta or {})
+        for source, chat_id, collection in sorted(
+            groups, key=lambda k: (k[0], k[1] or "", k[2])
+        ):
+            if source == "unknown":
+                payloads = await self._select_text_prefix_from_pages(
+                    lambda c=collection, ch=chat_id: self._iter_sourceless_points(c, ch)
                 )
-            except (TypeError, ValueError):
-                meta = {}
-            if not isinstance(meta, dict):
-                meta = {}
-            source = str(meta.get("source") or "unknown")
-            if source_group is not None and source != source_group:
-                continue
-            # a knowledge base file and a chat file with the same name are two sources
-            by_source.setdefault((source, meta.get("chat_id")), []).append(
-                {
-                    "id": doc["id"],
-                    "page_content": doc["content"] or "",
-                    "metadata": meta,
-                }
-            )
-
-        for source, chat_id in sorted(by_source, key=lambda k: (k[0], k[1] or "")):
-            payloads = [
-                PointStruct(
-                    id=p["id"],
-                    payload={
-                        "id": p["id"],
-                        "page_content": p["page_content"],
-                        "metadata": p["metadata"],
-                    },
-                    vector=[],
-                )
-                for p in by_source[(source, chat_id)]
-            ]
+            else:
+                payloads = await self.select_source_text_prefix(collection, source, chat_id)
+            stored_count: Optional[int] = None
+            if not payloads:
+                # No usable text: a bounded metadata-only pass counts the source's stored points so
+                # the all-binary/card case keeps the same ``empty-extraction`` warning with the real
+                # count (the same rule as ``run_llm_extraction_phase``).
+                count = 0
+                if source == "unknown":
+                    async for page in self._iter_sourceless_points(collection, chat_id):
+                        count += len(page)
+                        del page
+                else:
+                    async for page in self.iter_source_points(
+                        collection, source, chat_id, with_vectors=False, page_size=batch
+                    ):
+                        count += len(page)
+                        del page
+                stored_count = count
             outcome = await self._extract_concept_relations(
-                source, payloads, stray_cat, gen=gen
+                source, payloads, stray_cat, gen=gen, stored_count=stored_count
             )
             if isinstance(outcome, dict) and outcome.get("status") != "done":
                 log.error(

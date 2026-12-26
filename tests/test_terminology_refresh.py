@@ -128,6 +128,15 @@ def _install_cat_stub():
     looking.__path__ = []
     sys.modules["cat.looking_glass"] = looking
 
+    rabbit = types.ModuleType("cat.rabbit_hole")
+    rabbit.__path__ = []
+    sys.modules["cat.rabbit_hole"] = rabbit
+    batching = types.ModuleType("cat.rabbit_hole.batching")
+    batching.point_batch_size = lambda: 256
+    batching.embed_batch_size = lambda: 64
+    rabbit.batching = batching
+    sys.modules["cat.rabbit_hole.batching"] = batching
+
     stray = types.ModuleType("cat.looking_glass.stray_cat")
     stray.StrayCat = type("StrayCat", (), {})
     sys.modules["cat.looking_glass.stray_cat"] = stray

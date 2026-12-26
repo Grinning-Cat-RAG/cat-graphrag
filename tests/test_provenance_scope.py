@@ -84,24 +84,22 @@ if __name__ == "__main__":
         h = handler()
         h._enable_concept_relations = True
         rows = [
-            {"id": "d1", "content": "Alice", "metadata": json.dumps({"source": "a.pdf"})},
-            {"id": "d2", "content": "Bob", "metadata": json.dumps({"source": "a.pdf", "chat_id": "c1"})},
-            {"id": "d3", "content": "Carol", "metadata": json.dumps({"source": "a.pdf"})},
+            {"id": "d1", "content": "Alice", "metadata": json.dumps({"source": "a.pdf"}), "collection": gf.DECLARATIVE},
+            {"id": "d2", "content": "Bob", "metadata": json.dumps({"source": "a.pdf", "chat_id": "c1"}), "collection": gf.EPISODIC},
+            {"id": "d3", "content": "Carol", "metadata": json.dumps({"source": "a.pdf"}), "collection": gf.DECLARATIVE},
         ]
 
-        class Result:
-            def __init__(self):
-                self.rows = list(rows)
-
+        class EmptyResult:
             def __aiter__(self):
                 return self
 
             async def __anext__(self):
-                if not self.rows:
-                    raise StopAsyncIteration
-                return self.rows.pop(0)
+                raise StopAsyncIteration
 
-        class Session:
+            async def data(self):
+                return []
+
+        class EmptySession:
             async def __aenter__(self):
                 return self
 
@@ -109,19 +107,50 @@ if __name__ == "__main__":
                 return False
 
             async def run(self, query, **params):
-                return Result()
+                return EmptyResult()
+
+        async def sources(collection_name, limit=None, offset=None):
+            pairs = (
+                [("a.pdf", None)] if collection_name == gf.DECLARATIVE
+                else [("a.pdf", "c1")] if collection_name == gf.EPISODIC
+                else []
+            )
+            skip = int(offset) if offset and str(offset).isdigit() else 0
+            page = pairs[skip:skip + limit] if limit else pairs[skip:]
+            nxt = str(skip + len(page)) if limit and len(page) == limit else None
+            return page, nxt
+
+        async def points(collection_name, limit=None, offset=None, metadata=None, with_vectors=True):
+            matched = [
+                r for r in rows
+                if r["collection"] == collection_name
+                and all(json.loads(r["metadata"]).get(k) == v for k, v in (metadata or {}).items())
+            ]
+            skip = int(offset) if offset and str(offset).isdigit() else 0
+            page = matched[skip:skip + limit] if limit else matched[skip:]
+            nxt = str(skip + len(page)) if limit and len(page) == limit else None
+            return [
+                types.SimpleNamespace(
+                    id=r["id"],
+                    payload={"id": r["id"], "page_content": r["content"], "metadata": json.loads(r["metadata"])},
+                    vector=None,
+                )
+                for r in page
+            ], nxt
 
         async def connected():
             return None
 
         calls = []
 
-        async def extract(source, points, stray_cat=None, gen=None, llm=None):
+        async def extract(source, points, stray_cat=None, gen=None, llm=None, stored_count=None):
             calls.append((source, sorted(p.id for p in points), {p.payload["metadata"].get("chat_id") for p in points}))
             return {"status": "done"}
 
         h._ensure_connected = connected
-        h._get_session = lambda: Session()
+        h._get_session = lambda: EmptySession()
+        h.get_all_tenant_sources = sources
+        h.get_all_tenant_points = points
         h._extract_concept_relations = extract
         await h.recompute_concept_relations(types.SimpleNamespace(), gen="g")
         assert sorted(calls, key=str) == sorted([("a.pdf", ["d1", "d3"], {None}), ("a.pdf", ["d2"], {"c1"})], key=str), calls

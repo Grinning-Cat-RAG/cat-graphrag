@@ -343,6 +343,9 @@ class _FakeResult:
     async def single(self):
         return self._records[0] if self._records else None
 
+    async def consume(self):
+        return None
+
 
 class _FakeSession:
     def __init__(self, graph):

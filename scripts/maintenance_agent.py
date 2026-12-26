@@ -587,21 +587,42 @@ async def _rows(agent_id: str, collection: str | None) -> list[tuple[str, str | 
 async def _sources_without_state(ccat, collections: list[str]) -> list[tuple[str, str | None]]:
     """The sources of the collections found in the vector memory without a state (ingested before the states
     existed), read from their points. Their bytes are not checked here: ``reingest_source`` reports a source whose
-    file was not kept (``SourceNotKept``), so it is listed among the failures instead of being skipped."""
+    file was not kept (``SourceNotKept``), so it is listed among the failures instead of being skipped.
+
+    Uses the handler's lightweight paged ``get_all_tenant_sources`` listing when it exists (the GraphRAG handler);
+    otherwise (e.g. Qdrant) pages the source points with a finite ``limit=point_batch_size()`` and
+    ``with_vectors=False`` — never ``limit=None``."""
     from cat.db.cruds import ingestions as crud_ingestions
+    from cat.rabbit_hole.batching import point_batch_size
     from cat.services.memory.models import VectorMemoryType
 
     with_state = {(row["source"], row.get("chat_id")) for row in await crud_ingestions.list_statuses(ccat.agent_key)}
     found: list[tuple[str, str | None]] = []
+    handler = ccat.vector_memory_handler
+    list_sources = getattr(handler, "get_all_tenant_sources", None)
+    batch = point_batch_size()
     for collection in collections:  # a --collection value is the core's collection name
-        points, _ = await ccat.vector_memory_handler.get_all_tenant_points(
-            str(VectorMemoryType(collection)), with_vectors=False,
-        )
-        for point in points:
-            metadata = (point.payload or {}).get("metadata") or {}
-            key = (metadata.get("source"), metadata.get("chat_id"))
-            if key[0] and key not in with_state and key not in found:
-                found.append(key)
+        collection_name = str(VectorMemoryType(collection))
+        offset = None
+        while True:
+            if callable(list_sources):
+                pairs, next_offset = await list_sources(collection_name, limit=batch, offset=offset)
+                for source, chat_id in pairs:
+                    key = (source, chat_id)
+                    if source and key not in with_state and key not in found:
+                        found.append(key)
+            else:
+                points, next_offset = await handler.get_all_tenant_points(
+                    collection_name, limit=batch, offset=offset, with_vectors=False,
+                )
+                for point in points:
+                    metadata = (point.payload or {}).get("metadata") or {}
+                    key = (metadata.get("source"), metadata.get("chat_id"))
+                    if key[0] and key not in with_state and key not in found:
+                        found.append(key)
+            if next_offset is None:
+                break
+            offset = next_offset
     return found
 
 
