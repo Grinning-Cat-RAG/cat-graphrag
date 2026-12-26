@@ -29,7 +29,7 @@ except ImportError:
     distributed_lock = None
 
 from . import background_jobs
-from .batched_delete import delete_in_batches
+from .batched_delete import DELETE_BATCH_MAX_ITEMS, delete_in_batches
 from .entity_extractor import EntityExtractor
 from .epoch import EpochMixin
 from .models import EntityType
@@ -441,6 +441,20 @@ def _merge_entity_metadata(existing_raw: Optional[str], incoming: Dict) -> Dict:
         if doc_id not in docs:
             docs.append(doc_id)
     return {"source_documents": docs, "confidence": max(prev_conf, inc_conf)}
+
+
+def _chunk_write_batches(items: List[Any]) -> Iterable[List[Any]]:
+    """Split ``items`` into sequential slices of at most ``GRAPH_WRITE_BATCH_MAX_ITEMS`` items.
+
+    The guard is a memory guard, not a tuning knob: slices run one after another, never concurrently, so a very
+    large clone write cannot materialise an unbounded transaction. Read at call time (the constant is a module-level
+    guard).
+    """
+    max_items = GRAPH_WRITE_BATCH_MAX_ITEMS
+    if max_items < 1:
+        raise ValueError("GRAPH_WRITE_BATCH_MAX_ITEMS must be >= 1")
+    for start in range(0, len(items), max_items):
+        yield items[start : start + max_items]
 
 
 class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
@@ -2544,13 +2558,16 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         names: Dict[str, str],
         entity_map: Dict[str, str],
     ) -> Dict[str, int]:
-        """Write the cloned spaCy artifacts for the new source in ONE transaction.
+        """Write the cloned spaCy artifacts for the new source in bounded slices.
 
         Writes through the source handler (``self``) using the source generation's versioned names. Every
         agent-dependent identifier is remapped to the source tenant: entity ids via ``entity_map``, document ids
         via ``doc_map``, ``source_documents`` via ``doc_map`` and ``source_files`` to ``new_key``. Matched entities
         have any LLM-owned ``concept_gen``/``concept_gen_active`` markers removed, matching the spaCy batch write
-        contract, so a spaCy clone never resurrects a stale concept generation.
+        contract, so a spaCy clone never resurrects a stale concept generation. Entities, mentions, provenance,
+        relations and similar edges are split independently into sequential slices of at most
+        ``GRAPH_WRITE_BATCH_MAX_ITEMS`` items, one ``session.execute_write`` per slice (below the guard every list
+        is a single transaction); above it the writes still run one after another, never concurrently.
         """
         entity_embedding_prop = names["entity_embedding_prop"]
         relation = names["relation"]
@@ -2610,88 +2627,116 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             })
         similar = self._map_similar_edges(artifacts["similar"], doc_map)
 
-        async def _write(tx) -> None:
-            await self._merge_existing_entity_metadata(tx, entities)
-            if entities:
-                await tx.run(
-                    cast(LiteralString, f"""
-                        UNWIND $entities AS ent
-                        MERGE (e:Entity {{id: ent.id, tenant_id: $tenant_id}})
-                        ON CREATE SET
-                            e.name = ent.name,
-                            e.type = ent.type,
-                            e.types = ent.types,
-                            e.metadata = ent.metadata,
-                            e.{entity_embedding_prop} = ent.embedding
-                        ON MATCH SET
-                            e.metadata = ent.metadata,
-                            e.{entity_embedding_prop} = coalesce(e.{entity_embedding_prop}, ent.embedding)
-                        REMOVE e.concept_gen, e.concept_gen_active
+        async def _write_entities(tx, batch: List[Dict[str, Any]]) -> int:
+            await self._merge_existing_entity_metadata(tx, batch)
+            await tx.run(
+                cast(LiteralString, f"""
+                    UNWIND $entities AS ent
+                    MERGE (e:Entity {{id: ent.id, tenant_id: $tenant_id}})
+                    ON CREATE SET
+                        e.name = ent.name,
+                        e.type = ent.type,
+                        e.types = ent.types,
+                        e.metadata = ent.metadata,
+                        e.{entity_embedding_prop} = ent.embedding
+                    ON MATCH SET
+                        e.metadata = ent.metadata,
+                        e.{entity_embedding_prop} = coalesce(e.{entity_embedding_prop}, ent.embedding)
+                    REMOVE e.concept_gen, e.concept_gen_active
                     """),
-                    entities=entities,
-                    tenant_id=self.agent_id,
-                )
-            if mentions:
-                await tx.run(
-                    cast(LiteralString, """
-                        UNWIND $mentions AS m
-                        MATCH (d:Document {id: m.doc_id, tenant_id: $tenant_id})
-                        MATCH (e:Entity {id: m.entity_id, tenant_id: $tenant_id})
-                        MERGE (d)-[r:MENTIONS]->(e)
-                        ON CREATE SET r.created_at = datetime(), r.confidence = m.confidence
-                        ON MATCH SET r.last_seen = datetime(), r.confidence = m.confidence
-                    """),
-                    mentions=mentions,
-                    tenant_id=self.agent_id,
-                )
-            if provenance:
-                await tx.run(
-                    cast(LiteralString, """
-                        UNWIND $provenance AS p
-                        MATCH (d:Document {id: p.doc_id, tenant_id: $tenant_id})
-                        MATCH (e:Entity {id: p.entity_id, tenant_id: $tenant_id})
-                        MERGE (d)-[:PROVENANCE]->(e)
-                        SET e.tracked_by_provenance = true
-                    """),
-                    provenance=provenance,
-                    tenant_id=self.agent_id,
-                )
-            if relations:
-                await tx.run(
-                    cast(LiteralString, """
-                        UNWIND $relations AS rel
-                        MATCH (s:Entity {id: rel.source_id, tenant_id: $tenant_id})
-                        MATCH (t:Entity {id: rel.target_id, tenant_id: $tenant_id})
-                        MERGE (s)-[r:RELATED_TO {type: rel.rel_type}]->(t)
-                        ON CREATE SET
-                            r.weight = rel.weight,
-                            r.created_at = datetime(),
-                            r.source_files = rel.source_files
-                        ON MATCH SET r.source_files = CASE
-                            WHEN rel.source_files IS NULL THEN r.source_files
-                            WHEN r.source_files IS NULL THEN rel.source_files
-                            ELSE [x IN r.source_files WHERE NOT x IN rel.source_files] + rel.source_files
-                        END
-                    """),
-                    relations=relations,
-                    tenant_id=self.agent_id,
-                )
-            if similar:
-                await tx.run(
-                    cast(LiteralString, f"""
-                        UNWIND $similar AS sim
-                        MATCH (a:Document {{id: sim.doc_id, tenant_id: $tenant_id}})
-                        MATCH (b:Document {{id: sim.other_id, tenant_id: $tenant_id}})
-                        MERGE (a)-[r:{relation}]->(b)
-                        SET r.score = sim.score, r.updated_at = datetime()
-                    """),
-                    similar=similar,
-                    tenant_id=self.agent_id,
-                )
+                entities=batch,
+                tenant_id=self.agent_id,
+            )
+            return len(batch)
 
+        async def _write_mentions(tx, batch: List[Dict[str, Any]]) -> int:
+            await tx.run(
+                cast(LiteralString, """
+                    UNWIND $mentions AS m
+                    MATCH (d:Document {id: m.doc_id, tenant_id: $tenant_id})
+                    MATCH (e:Entity {id: m.entity_id, tenant_id: $tenant_id})
+                    MERGE (d)-[r:MENTIONS]->(e)
+                    ON CREATE SET r.created_at = datetime(), r.confidence = m.confidence
+                    ON MATCH SET r.last_seen = datetime(), r.confidence = m.confidence
+                """),
+                mentions=batch,
+                tenant_id=self.agent_id,
+            )
+            return len(batch)
+
+        async def _write_provenance(tx, batch: List[Dict[str, Any]]) -> int:
+            await tx.run(
+                cast(LiteralString, """
+                    UNWIND $provenance AS p
+                    MATCH (d:Document {id: p.doc_id, tenant_id: $tenant_id})
+                    MATCH (e:Entity {id: p.entity_id, tenant_id: $tenant_id})
+                    MERGE (d)-[:PROVENANCE]->(e)
+                    SET e.tracked_by_provenance = true
+                """),
+                provenance=batch,
+                tenant_id=self.agent_id,
+            )
+            return len(batch)
+
+        async def _write_relations(tx, batch: List[Dict[str, Any]]) -> int:
+            await tx.run(
+                cast(LiteralString, """
+                    UNWIND $relations AS rel
+                    MATCH (s:Entity {id: rel.source_id, tenant_id: $tenant_id})
+                    MATCH (t:Entity {id: rel.target_id, tenant_id: $tenant_id})
+                    MERGE (s)-[r:RELATED_TO {type: rel.rel_type}]->(t)
+                    ON CREATE SET
+                        r.weight = rel.weight,
+                        r.created_at = datetime(),
+                        r.source_files = rel.source_files
+                    ON MATCH SET r.source_files = CASE
+                        WHEN rel.source_files IS NULL THEN r.source_files
+                        WHEN r.source_files IS NULL THEN rel.source_files
+                        ELSE [x IN r.source_files WHERE NOT x IN rel.source_files] + rel.source_files
+                    END
+                """),
+                relations=batch,
+                tenant_id=self.agent_id,
+            )
+            return len(batch)
+
+        async def _write_similar(tx, batch: List[Dict[str, Any]]) -> int:
+            await tx.run(
+                cast(LiteralString, f"""
+                    UNWIND $similar AS sim
+                    MATCH (a:Document {{id: sim.doc_id, tenant_id: $tenant_id}})
+                    MATCH (b:Document {{id: sim.other_id, tenant_id: $tenant_id}})
+                    MERGE (a)-[r:{relation}]->(b)
+                    SET r.score = sim.score, r.updated_at = datetime()
+                """),
+                similar=batch,
+                tenant_id=self.agent_id,
+            )
+            return len(batch)
+
+        processed = 0
         async with self._get_session() as session:
-            await session.execute_write(_write)
-        return {"processed": len(entities) + len(relations)}
+            for batch in _chunk_write_batches(entities):
+                processed += await session.execute_write(
+                    lambda tx, batch=batch: _write_entities(tx, batch)
+                )
+            for batch in _chunk_write_batches(mentions):
+                await session.execute_write(
+                    lambda tx, batch=batch: _write_mentions(tx, batch)
+                )
+            for batch in _chunk_write_batches(provenance):
+                await session.execute_write(
+                    lambda tx, batch=batch: _write_provenance(tx, batch)
+                )
+            for batch in _chunk_write_batches(relations):
+                processed += await session.execute_write(
+                    lambda tx, batch=batch: _write_relations(tx, batch)
+                )
+            for batch in _chunk_write_batches(similar):
+                await session.execute_write(
+                    lambda tx, batch=batch: _write_similar(tx, batch)
+                )
+        return {"processed": processed}
 
     async def _write_concept_clone(
         self,
@@ -2702,7 +2747,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         entity_map: Dict[str, str],
         concept_gen: str,
     ) -> Dict[str, int]:
-        """Write the cloned concept artifacts for the new source in ONE transaction.
+        """Write the cloned concept artifacts for the new source in bounded slices.
 
         Writes through the source handler (``self``) using the source generation's versioned names. Every
         agent-dependent identifier is remapped to the source tenant: entity ids via ``entity_map``, document ids
@@ -2710,7 +2755,10 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         node/edge is tagged with the SOURCE's ``concept_gen`` (never the donor's) and entity
         ``concept_gen_active`` is cleared to null, matching ``_store_concept_relations``. On match, only nodes that
         already carry a ``concept_gen`` are retagged: a pre-existing NER-owned entity (``concept_gen IS NULL``)
-        stays untagged, following the same ownership rule as ``_store_concept_relations``.
+        stays untagged, following the same ownership rule as ``_store_concept_relations``. Entities, provenance,
+        relations and similar edges are split independently into sequential slices of at most
+        ``GRAPH_WRITE_BATCH_MAX_ITEMS`` items, one ``session.execute_write`` per slice (below the guard every list
+        is a single transaction); above it the writes still run one after another, never concurrently.
         """
         entity_embedding_prop = names["entity_embedding_prop"]
         relation = names["relation"]
@@ -2763,77 +2811,99 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             })
         similar = self._map_similar_edges(artifacts["similar"], doc_map)
 
-        async def _write(tx) -> None:
-            await self._merge_existing_entity_metadata(tx, entities)
-            if entities:
-                await tx.run(
-                    cast(LiteralString, f"""
-                        UNWIND $entities AS ent
-                        MERGE (e:Entity {{id: ent.id, tenant_id: $tenant_id}})
-                        ON CREATE SET
-                            e.name = ent.name,
-                            e.type = ent.type,
-                            e.types = ent.types,
-                            e.metadata = ent.metadata,
-                            e.concept_gen = ent.concept_gen,
-                            e.concept_gen_active = ent.concept_gen_active,
-                            e.{entity_embedding_prop} = ent.embedding
-                        ON MATCH SET
-                            e.metadata = ent.metadata,
-                            e.concept_gen = CASE WHEN e.concept_gen IS NOT NULL THEN ent.concept_gen ELSE e.concept_gen END,
-                            e.concept_gen_active = CASE WHEN e.concept_gen IS NOT NULL THEN ent.concept_gen_active ELSE e.concept_gen_active END,
-                            e.{entity_embedding_prop} = coalesce(e.{entity_embedding_prop}, ent.embedding)
-                    """),
-                    entities=entities,
-                    tenant_id=self.agent_id,
-                )
-            if provenance:
-                await tx.run(
-                    cast(LiteralString, """
-                        UNWIND $provenance AS p
-                        MATCH (d:Document {id: p.doc_id, tenant_id: $tenant_id})
-                        MATCH (e:Entity {id: p.entity_id, tenant_id: $tenant_id})
-                        MERGE (d)-[:PROVENANCE]->(e)
-                        SET e.tracked_by_provenance = true
-                    """),
-                    provenance=provenance,
-                    tenant_id=self.agent_id,
-                )
-            if relations:
-                await tx.run(
-                    cast(LiteralString, """
-                        UNWIND $relations AS rel
-                        MATCH (s:Entity {id: rel.source_id, tenant_id: $tenant_id})
-                        MATCH (t:Entity {id: rel.target_id, tenant_id: $tenant_id})
-                        MERGE (s)-[r:RELATED_TO {type: rel.rel_type}]->(t)
-                        SET r.concept_gen = rel.concept_gen
-                        SET r.weight = coalesce(r.weight, rel.weight)
-                        SET r.text = rel.text
-                        SET r.source_files = CASE
-                            WHEN rel.source_files IS NULL THEN r.source_files
-                            WHEN r.source_files IS NULL THEN rel.source_files
-                            ELSE [x IN r.source_files WHERE NOT x IN rel.source_files] + rel.source_files
-                        END
-                    """),
-                    relations=relations,
-                    tenant_id=self.agent_id,
-                )
-            if similar:
-                await tx.run(
-                    cast(LiteralString, f"""
-                        UNWIND $similar AS sim
-                        MATCH (a:Document {{id: sim.doc_id, tenant_id: $tenant_id}})
-                        MATCH (b:Document {{id: sim.other_id, tenant_id: $tenant_id}})
-                        MERGE (a)-[r:{relation}]->(b)
-                        SET r.score = sim.score, r.updated_at = datetime()
-                    """),
-                    similar=similar,
-                    tenant_id=self.agent_id,
-                )
+        async def _write_entities(tx, batch: List[Dict[str, Any]]) -> int:
+            await self._merge_existing_entity_metadata(tx, batch)
+            await tx.run(
+                cast(LiteralString, f"""
+                    UNWIND $entities AS ent
+                    MERGE (e:Entity {{id: ent.id, tenant_id: $tenant_id}})
+                    ON CREATE SET
+                        e.name = ent.name,
+                        e.type = ent.type,
+                        e.types = ent.types,
+                        e.metadata = ent.metadata,
+                        e.concept_gen = ent.concept_gen,
+                        e.concept_gen_active = ent.concept_gen_active,
+                        e.{entity_embedding_prop} = ent.embedding
+                    ON MATCH SET
+                        e.metadata = ent.metadata,
+                        e.concept_gen = CASE WHEN e.concept_gen IS NOT NULL THEN ent.concept_gen ELSE e.concept_gen END,
+                        e.concept_gen_active = CASE WHEN e.concept_gen IS NOT NULL THEN ent.concept_gen_active ELSE e.concept_gen_active END,
+                        e.{entity_embedding_prop} = coalesce(e.{entity_embedding_prop}, ent.embedding)
+                """),
+                entities=batch,
+                tenant_id=self.agent_id,
+            )
+            return 0  # concept processed count is the relation count (as before)
 
+        async def _write_provenance(tx, batch: List[Dict[str, Any]]) -> int:
+            await tx.run(
+                cast(LiteralString, """
+                    UNWIND $provenance AS p
+                    MATCH (d:Document {id: p.doc_id, tenant_id: $tenant_id})
+                    MATCH (e:Entity {id: p.entity_id, tenant_id: $tenant_id})
+                    MERGE (d)-[:PROVENANCE]->(e)
+                    SET e.tracked_by_provenance = true
+                """),
+                provenance=batch,
+                tenant_id=self.agent_id,
+            )
+            return len(batch)
+
+        async def _write_relations(tx, batch: List[Dict[str, Any]]) -> int:
+            await tx.run(
+                cast(LiteralString, """
+                    UNWIND $relations AS rel
+                    MATCH (s:Entity {id: rel.source_id, tenant_id: $tenant_id})
+                    MATCH (t:Entity {id: rel.target_id, tenant_id: $tenant_id})
+                    MERGE (s)-[r:RELATED_TO {type: rel.rel_type}]->(t)
+                    SET r.concept_gen = rel.concept_gen
+                    SET r.weight = coalesce(r.weight, rel.weight)
+                    SET r.text = rel.text
+                    SET r.source_files = CASE
+                        WHEN rel.source_files IS NULL THEN r.source_files
+                        WHEN r.source_files IS NULL THEN rel.source_files
+                        ELSE [x IN r.source_files WHERE NOT x IN rel.source_files] + rel.source_files
+                    END
+                """),
+                relations=batch,
+                tenant_id=self.agent_id,
+            )
+            return len(batch)
+
+        async def _write_similar(tx, batch: List[Dict[str, Any]]) -> int:
+            await tx.run(
+                cast(LiteralString, f"""
+                    UNWIND $similar AS sim
+                    MATCH (a:Document {{id: sim.doc_id, tenant_id: $tenant_id}})
+                    MATCH (b:Document {{id: sim.other_id, tenant_id: $tenant_id}})
+                    MERGE (a)-[r:{relation}]->(b)
+                    SET r.score = sim.score, r.updated_at = datetime()
+                """),
+                similar=batch,
+                tenant_id=self.agent_id,
+            )
+            return len(batch)
+
+        processed = 0
         async with self._get_session() as session:
-            await session.execute_write(_write)
-        return {"processed": len(relations)}
+            for batch in _chunk_write_batches(entities):
+                processed += await session.execute_write(
+                    lambda tx, batch=batch: _write_entities(tx, batch)
+                )
+            for batch in _chunk_write_batches(provenance):
+                await session.execute_write(
+                    lambda tx, batch=batch: _write_provenance(tx, batch)
+                )
+            for batch in _chunk_write_batches(relations):
+                processed += await session.execute_write(
+                    lambda tx, batch=batch: _write_relations(tx, batch)
+                )
+            for batch in _chunk_write_batches(similar):
+                await session.execute_write(
+                    lambda tx, batch=batch: _write_similar(tx, batch)
+                )
+        return {"processed": processed}
 
     async def _donor_concept_generation(
         self,
@@ -4176,7 +4246,9 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         existed only because of what is being removed): ``key`` (one source), every key starting with ``prefix`` (a
         chat), or with ``knowledge_base`` every key of the knowledge base (not of a chat). ``concept_gen`` restricts
         the edges to one phase's product (``True``: the LLM concepts, ``False``: the spaCy relations, ``None``: both).
-        Bounded sequential batches (a large tenant exceeds the transaction memory of Neo4j in one)."""
+        Bounded candidate loop: each iteration fetches at most ``DELETE_BATCH_MAX_ITEMS`` edge ids
+        (``RETURN elementId(r) AS rid LIMIT $batch``, no full id list in memory), strips/deletes that batch and
+        repeats until the fresh query returns no rows."""
         scope = {
             "key": key, "prefix": prefix, "kb": knowledge_base, "chat_prefix": _CHAT_PROVENANCE_PREFIX,
             "concept_gen": concept_gen,
@@ -4186,16 +4258,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             " OR ($kb AND NOT x STARTS WITH $chat_prefix))"
         )
         owned = "($concept_gen IS NULL OR (r.concept_gen IS NOT NULL) = $concept_gen)"
-        result = await session.run(
-            cast(LiteralString, f"""
-            MATCH (:Entity {{tenant_id: $tenant_id}})-[r:RELATED_TO]->(:Entity {{tenant_id: $tenant_id}})
-            WHERE r.source_files IS NOT NULL AND any(x IN r.source_files WHERE {removed}) AND {owned}
-            RETURN elementId(r) AS rid
-            """),
-            tenant_id=self.agent_id,
-            **scope,
-        )
-        related_ids = [record["rid"] async for record in result if record["rid"] is not None]
+        batch_size = DELETE_BATCH_MAX_ITEMS
 
         async def _strip(batch: List[str]) -> None:
             await (
@@ -4213,7 +4276,22 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 )
             ).consume()
 
-        await delete_in_batches(related_ids, _strip)
+        while True:
+            result = await session.run(
+                cast(LiteralString, f"""
+                MATCH (:Entity {{tenant_id: $tenant_id}})-[r:RELATED_TO]->(:Entity {{tenant_id: $tenant_id}})
+                WHERE r.source_files IS NOT NULL AND any(x IN r.source_files WHERE {removed}) AND {owned}
+                RETURN elementId(r) AS rid
+                LIMIT $batch
+                """),
+                tenant_id=self.agent_id,
+                batch=batch_size,
+                **scope,
+            )
+            batch = [record["rid"] async for record in result if record["rid"] is not None]
+            if not batch:
+                break
+            await _strip(batch)
 
     @tenant_write_locked("wipe tenant graph")
     async def wipe_tenant_graph(self) -> None:
@@ -4276,6 +4354,13 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         The source's SourceFile node (document structure, built during the
         embedding phase) is kept: it is removed with the source's points.
 
+        Every read and delete below is bounded: the source Documents are
+        walked in keyset pages ordered by id, and candidate entities and
+        similarity edges are resolved in fresh loops of at most
+        ``DELETE_BATCH_MAX_ITEMS`` ids (no full id list is materialised); the
+        resolved candidate page has its edges deleted only after the
+        candidates were resolved, and is pruned right after.
+
         Returns the number of Document nodes that belonged to the source (0 is
         a valid "nothing was derived" result, not an error).
         """
@@ -4301,107 +4386,125 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             "meta": f'"source": {json.dumps(source)}',
             "chat_meta": f'"chat_id": {json.dumps(chat_id)}' if chat_id else None,
         }
+        batch_size = DELETE_BATCH_MAX_ITEMS
+        doc_count = 0
         async with self._get_session() as session:
-            # Resolve the source's Document ids FIRST (read only), then drive
-            # every delete below from bounded sequential batches. A single
-            # transaction over a large source exceeds Neo4j's tx memory limit;
-            # see batched_delete.DELETE_BATCH_MAX_ITEMS.
-            result = await session.run(
-                """
-                MATCH (c:Collection {name: $collection_name, tenant_id: $tenant_id})<-[:BELONGS_TO]-(d:Document)
-                WHERE d.tenant_id = $tenant_id
-                  AND d.metadata CONTAINS $meta
-                  AND ($chat_meta IS NULL OR d.metadata CONTAINS $chat_meta)
-                RETURN d.id AS id
-                """,
-                **scope,
-            )
-            document_ids = [
-                record["id"] async for record in result if record["id"] is not None
-            ]
-            doc_count = len(document_ids)
+            # Keyset pages of the source's Document ids, ordered by id: the purge
+            # never deletes Documents, so a fresh LIMIT query would return the
+            # same rows; `d.id > $last_id` advances past what was processed. Every
+            # delete/prune below is driven by at most DELETE_BATCH_MAX_ITEMS ids
+            # (see batched_delete.DELETE_BATCH_MAX_ITEMS), resolving candidates
+            # BEFORE their edges are removed.
+            last_doc_id: Optional[str] = None
+            while True:
+                result = await session.run(
+                    """
+                    MATCH (c:Collection {name: $collection_name, tenant_id: $tenant_id})<-[:BELONGS_TO]-(d:Document)
+                    WHERE d.tenant_id = $tenant_id
+                      AND d.metadata CONTAINS $meta
+                      AND ($chat_meta IS NULL OR d.metadata CONTAINS $chat_meta)
+                      AND d.id IS NOT NULL
+                      AND ($last_id IS NULL OR d.id > $last_id)
+                    RETURN d.id AS id
+                    ORDER BY d.id
+                    LIMIT $batch
+                    """,
+                    **scope,
+                    last_id=last_doc_id,
+                    batch=batch_size,
+                )
+                doc_batch = [
+                    record["id"] async for record in result if record["id"] is not None
+                ]
+                if not doc_batch:
+                    break
+                doc_count += len(doc_batch)
+                last_doc_id = doc_batch[-1]
 
-            # Candidates MUST be resolved before their edges are removed: only
-            # entities this source pointed at may ever be pruned here.
-            result = await session.run(
-                f"""
-                MATCH (d:Document {{tenant_id: $tenant_id}})-[r]->(e:Entity {{tenant_id: $tenant_id}})
-                WHERE d.id IN $doc_ids
-                  AND type(r) IN ['PROVENANCE', 'MENTIONS']
-                  AND {entity_owned}
-                RETURN DISTINCT e.id AS id
-                """,
-                tenant_id=tenant_id,
-                doc_ids=document_ids,
-            )
-            candidate_entity_ids = [
-                record["id"] async for record in result if record["id"] is not None
-            ]
-
-            async def _delete_source_edges(batch: List[str]) -> None:
-                await (
-                    await session.run(
+                # Candidates MUST be resolved before their edges are removed:
+                # only entities this source pointed at may ever be pruned here.
+                # Fresh bounded queries: each page's edges are deleted only
+                # after its candidates were resolved; the deleted edges drop
+                # those entities out of the next fresh query until none remain.
+                while True:
+                    result = await session.run(
                         f"""
                         MATCH (d:Document {{tenant_id: $tenant_id}})-[r]->(e:Entity {{tenant_id: $tenant_id}})
                         WHERE d.id IN $doc_ids
                           AND type(r) IN ['PROVENANCE', 'MENTIONS']
                           AND {entity_owned}
-                        DELETE r
+                        RETURN DISTINCT e.id AS id
+                        LIMIT $batch
                         """,
                         tenant_id=tenant_id,
-                        doc_ids=batch,
+                        doc_ids=doc_batch,
+                        batch=batch_size,
                     )
-                ).consume()
-
-            await delete_in_batches(document_ids, _delete_source_edges)
-
-            async def _prune_entities(batch: List[str]) -> None:
-                await (
-                    await session.run(
-                        """
-                        MATCH (e:Entity {tenant_id: $tenant_id})
-                        WHERE e.id IN $ids
-                          AND NOT (e)<-[:PROVENANCE]-()
-                          AND NOT (e)<-[:MENTIONS]-()
-                        DETACH DELETE e
-                        """,
-                        tenant_id=tenant_id,
-                        ids=batch,
-                    )
-                ).consume()
-
-            await delete_in_batches(candidate_entity_ids, _prune_entities)
-
-            # SIMILAR_TO_* edges are a spaCy-phase product: the LLM purge leaves them.
-            if phase != GRAPH_LLM_PHASE:
-                result = await session.run(
-                    """
-                    MATCH (d:Document {tenant_id: $tenant_id})-[r]-(:Document {tenant_id: $tenant_id})
-                    WHERE d.id IN $doc_ids AND type(r) STARTS WITH 'SIMILAR_TO'
-                    RETURN DISTINCT elementId(r) AS rid
-                    """,
-                    tenant_id=tenant_id,
-                    doc_ids=document_ids,
-                )
-                similar_ids = [
-                    record["rid"] async for record in result if record["rid"] is not None
-                ]
-
-                async def _delete_similar(batch: List[str]) -> None:
+                    entity_batch = [
+                        record["id"] async for record in result if record["id"] is not None
+                    ]
+                    if not entity_batch:
+                        break
                     await (
                         await session.run(
-                            """
-                            MATCH (a:Document {tenant_id: $tenant_id})-[r]-(b:Document {tenant_id: $tenant_id})
-                            WHERE elementId(r) IN $rids
-                              AND type(r) STARTS WITH 'SIMILAR_TO'
+                            f"""
+                            MATCH (d:Document {{tenant_id: $tenant_id}})-[r]->(e:Entity {{tenant_id: $tenant_id}})
+                            WHERE d.id IN $doc_ids
+                              AND e.id IN $ids
+                              AND type(r) IN ['PROVENANCE', 'MENTIONS']
+                              AND {entity_owned}
                             DELETE r
                             """,
                             tenant_id=tenant_id,
-                            rids=batch,
+                            doc_ids=doc_batch,
+                            ids=entity_batch,
+                        )
+                    ).consume()
+                    await (
+                        await session.run(
+                            """
+                            MATCH (e:Entity {tenant_id: $tenant_id})
+                            WHERE e.id IN $ids
+                              AND NOT (e)<-[:PROVENANCE]-()
+                              AND NOT (e)<-[:MENTIONS]-()
+                            DETACH DELETE e
+                            """,
+                            tenant_id=tenant_id,
+                            ids=entity_batch,
                         )
                     ).consume()
 
-                await delete_in_batches(similar_ids, _delete_similar)
+                # SIMILAR_TO_* edges are a spaCy-phase product: the LLM purge leaves them.
+                if phase != GRAPH_LLM_PHASE:
+                    while True:
+                        result = await session.run(
+                            """
+                            MATCH (d:Document {tenant_id: $tenant_id})-[r]-(:Document {tenant_id: $tenant_id})
+                            WHERE d.id IN $doc_ids AND type(r) STARTS WITH 'SIMILAR_TO'
+                            RETURN DISTINCT elementId(r) AS rid
+                            LIMIT $batch
+                            """,
+                            tenant_id=tenant_id,
+                            doc_ids=doc_batch,
+                            batch=batch_size,
+                        )
+                        similar_batch = [
+                            record["rid"] async for record in result if record["rid"] is not None
+                        ]
+                        if not similar_batch:
+                            break
+                        await (
+                            await session.run(
+                                """
+                                MATCH (a:Document {tenant_id: $tenant_id})-[r]-(b:Document {tenant_id: $tenant_id})
+                                WHERE elementId(r) IN $rids
+                                  AND type(r) STARTS WITH 'SIMILAR_TO'
+                                DELETE r
+                                """,
+                                tenant_id=tenant_id,
+                                rids=similar_batch,
+                            )
+                        ).consume()
 
             # RELATED_TO provenance strip (this source's key) + empty-edge delete, chunked.
             await self._strip_provenance(session, key=provenance_key(source, chat_id), concept_gen=concept_gen)

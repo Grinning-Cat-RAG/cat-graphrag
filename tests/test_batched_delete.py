@@ -155,21 +155,31 @@ if __name__ == "__main__":
 
             # ── reads ─────────────────────────────────────────────────────
             if "RETURN d.id AS id" in q:
-                ids = [
+                ids = sorted(
                     did
                     for did, meta in store.docs.items()
                     if meta.get("tenant") == tenant
                     and (store.source_name is None
                          or meta.get("source") == store.source_name)
-                ]
+                )
+                if "ORDER BY d.id" in q or "LIMIT $batch" in q:
+                    # keyset page of the purge: advance past $last_id, at most $batch ids
+                    last_id = params.get("last_id")
+                    if last_id is not None:
+                        ids = [did for did in ids if did > last_id]
+                    if "batch" in params:
+                        ids = ids[:int(params["batch"])]
                 return _FakeResult([{"id": did} for did in ids])
 
             if "RETURN DISTINCT e.id AS id" in q:
-                return _FakeResult([
-                    {"id": eid}
+                ids = [
+                    eid
                     for eid, ent in store.entities.items()
                     if ent.get("tenant") == tenant
-                ])
+                ]
+                if "batch" in params:
+                    ids = ids[:int(params["batch"])]
+                return _FakeResult([{"id": eid} for eid in ids])
 
             if "RETURN e.id AS id" in q:
                 records = []
@@ -187,20 +197,26 @@ if __name__ == "__main__":
 
             if "elementId(r) AS rid" in q:
                 if "SIMILAR_TO" in q:
-                    return _FakeResult([
-                        {"rid": rid}
+                    rids = [
+                        rid
                         for rid, rel in store.similar.items()
                         if rid in params.get("rids", list(store.similar))
                         and rel.get("tenant") == tenant
-                    ])
-                return _FakeResult([
-                    {"rid": rid}
+                    ]
+                    if "batch" in params:
+                        rids = rids[:int(params["batch"])]
+                    return _FakeResult([{"rid": rid} for rid in rids])
+                rids = [
+                    rid
                     for rid, rel in store.related.items()
                     if rid in store.related
                     and rid in params.get("rids", list(store.related))
                     and ent_tenant(store, rid) == tenant
                     and any(_removed(f, params) for f in (store.related[rid].get("files") or []))
-                ])
+                ]
+                if "batch" in params:
+                    rids = rids[:int(params["batch"])]
+                return _FakeResult([{"rid": rid} for rid in rids])
 
             if "RETURN elementId(sf) AS sid" in q:  # the orphan SourceFiles, by node (here: by name)
                 return _FakeResult([{"sid": name} for name in sorted(store.sourcefiles)])
