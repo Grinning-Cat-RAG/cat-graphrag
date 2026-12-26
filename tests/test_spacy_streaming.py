@@ -1013,6 +1013,80 @@ if __name__ == "__main__":
                 os.environ["CAT_INGESTION_POINT_BATCH_SIZE"] = old
         print("PASS test_extraction_sub_batches_at_most_32")
 
+    async def entity_embedding_probe(batch_size=2, fail_on_call=None):
+        names = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"]
+        graph = FakeGraph()
+        handler = make_handler(graph)
+        handler._enable_entity_embeddings = True
+
+        class FakeEntity:
+            def __init__(self, name):
+                self.name = name
+                self.type = graphrag_handler.EntityType.CONCEPT
+                self.confidence = 0.9
+
+        class FakeExtraction:
+            def __init__(self, entities):
+                self.entities = entities
+                self.relations = []
+
+        class FakeEntityExtractor:
+            async def extract(self, content, document_id, metadata):
+                return FakeExtraction([FakeEntity(name) for name in names])
+
+            @staticmethod
+            def get_entity_hash(name, entity_type, tenant_id):
+                return f"E:{name}"
+
+        class SpyEmbedder:
+            def __init__(self):
+                self.calls = []
+
+            def embed_documents(self, texts):
+                self.calls.append(list(texts))
+                if fail_on_call is not None and len(self.calls) == fail_on_call:
+                    raise RuntimeError("embedder unavailable")
+                return [[float(len(text)), 1.0] for text in texts]
+
+        embedder = SpyEmbedder()
+        handler._entity_extractor = FakeEntityExtractor()
+        handler._embedder = embedder
+
+        rabbit = sys.modules["cat.rabbit_hole"]
+        batching = sys.modules["cat.rabbit_hole.batching"]
+        old_runner = getattr(rabbit, "run_in_ingestion_executor", None)
+        old_embed_batch = batching.embed_batch_size
+
+        async def run_inline(func, *args, **kwargs):
+            return func(*args, **kwargs)
+
+        rabbit.run_in_ingestion_executor = run_inline
+        batching.embed_batch_size = lambda: batch_size
+        try:
+            result = await graphrag_handler.GraphRAGHandler._extract_document_graph(
+                handler, "doc-1", "Alpha Beta Gamma Delta Epsilon", {"source": "a.pdf"}
+            )
+        finally:
+            if old_runner is None:
+                delattr(rabbit, "run_in_ingestion_executor")
+            else:
+                rabbit.run_in_ingestion_executor = old_runner
+            batching.embed_batch_size = old_embed_batch
+        return result, embedder.calls, names
+
+    async def test_extract_document_graph_embeds_entity_names_in_batches():
+        result, calls, names = await entity_embedding_probe(batch_size=2)
+        lowered = [name.lower() for name in names]
+        assert result is not None, "no extraction result"
+        assert [len(call) for call in calls] == [2, 2, 1], calls
+        assert all(len(call) <= 2 for call in calls), calls
+        assert [name for call in calls for name in call] == lowered, calls
+        entities = result["entities"]
+        assert [ent["name"] for ent in entities] == lowered, entities
+        for ent, name in zip(entities, lowered):
+            assert ent["embedding"] == [float(len(name)), 1.0], (ent["name"], ent["embedding"])
+        print("PASS _extract_document_graph embeds entity names in embed_batch_size slices")
+
     async def test_multi_batch_add_points_derived_graph_equals_one_call():
         points = make_points("a.pdf", ["Alice met Bob", "Carol saw Dave", "Erin met Frank",
                                         "Grace met Heidi", "Ivan met Judy"])
@@ -1253,6 +1327,7 @@ if __name__ == "__main__":
         test_iter_source_points_pages_with_finite_limit_until_next_offset_none,
         test_source_pages_read_with_finite_limit_at_most_point_batch_size,
         test_extraction_sub_batches_at_most_32,
+        test_extract_document_graph_embeds_entity_names_in_batches,
         test_multi_batch_add_points_derived_graph_equals_one_call,
         test_add_points_to_tenant_unwind_slices_at_most_point_batch_size,
         test_per_page_spacy_phase_canonical_graph_dump_equals_all_at_once,
@@ -1346,6 +1421,14 @@ if __name__ == "__main__":
             print(f"  ingestion_route_pending_source_tasks={route_tasks}")
             print(f"  similarity_route_similarity_edges={sorted(graph_c.similarity)}")
             print(f"  outside_routes={graph_c.after_outside_routes}")
+
+            result_d, calls_d, names_d = await entity_embedding_probe(batch_size=2)
+            print("MANUAL QA scenario D (entity embeddings, CAT_INGESTION_EMBED_BATCH_SIZE=2)")
+            print(f"  entity_names={[n.lower() for n in names_d]}")
+            print(f"  embed_call_sizes={[len(c) for c in calls_d]}")
+            print(f"  embed_calls={calls_d}")
+            print(f"  all_calls_at_most_batch_size={all(len(c) <= 2 for c in calls_d)}")
+            print(f"  embeddings_assigned={sum(1 for e in result_d['entities'] if e.get('embedding'))}")
         finally:
             if old is None:
                 os.environ.pop("CAT_INGESTION_POINT_BATCH_SIZE", None)
@@ -1425,6 +1508,17 @@ if __name__ == "__main__":
             result_l = await handler_l.run_spacy_extraction_phase("r.pdf", DECLARATIVE)
             print(f"  status={result_l['status']} leftover_done={stale.done()}")
             print(f"  pending_source_tasks={handler_l._pending_source_tasks}")
+
+            print("ADVERSARIAL malformed input: entity embedding slice failure")
+            result_e, calls_e, _names_e = await entity_embedding_probe(batch_size=2, fail_on_call=2)
+            print(f"  embed_call_sizes={[len(c) for c in calls_e]}")
+            print(f"  embeddings_assigned={sum(1 for e in result_e['entities'] if e.get('embedding'))}")
+            print(f"  entities_returned={len(result_e['entities'])}")
+
+            print("ADVERSARIAL stale state: entity embedding retry after failure")
+            result_r, calls_r, _names_r = await entity_embedding_probe(batch_size=2)
+            print(f"  retry_embed_call_sizes={[len(c) for c in calls_r]}")
+            print(f"  retry_embeddings_assigned={sum(1 for e in result_r['entities'] if e.get('embedding'))}")
 
             print("ADVERSARIAL misleading success output: actual outputs")
             print(f"  empty_extraction_result={await _empty_result()}")

@@ -478,7 +478,8 @@ class FakeGraphStore:
             )
             return {"processed": processed}
 
-        async def concepts(source, stored_points, stray_cat=None, gen=None, llm=None, stored_count=None):
+        async def concepts(source, stored_points, stray_cat=None, gen=None, llm=None, stored_count=None,
+                           document_ids=None):
             outcome = store.concept_outcomes.pop(0) if store.concept_outcomes else "done"
             if outcome == "not_ready":
                 return {"status": "not_ready", "retry_after": 0, "reason": "llm busy"}

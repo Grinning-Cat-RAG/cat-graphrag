@@ -880,12 +880,14 @@ if __name__ == "__main__":
         handler = make_handler(store)
         captured = {}
 
-        async def spy_extract(source, stored_points, stray_cat=None, gen=None, llm=None, stored_count=None):
+        async def spy_extract(source, stored_points, stray_cat=None, gen=None, llm=None, stored_count=None,
+                              document_ids=None):
             captured["source"] = source
             captured["stored_points"] = list(stored_points)
             captured["stored_count"] = stored_count
+            captured["document_ids"] = document_ids
             return await original_extract(source, stored_points, stray_cat=stray_cat, gen=gen, llm=llm,
-                                          stored_count=stored_count)
+                                          stored_count=stored_count, document_ids=document_ids)
 
         original_extract = handler._extract_concept_relations
         handler._extract_concept_relations = spy_extract
@@ -905,6 +907,131 @@ if __name__ == "__main__":
         assert all(with_vectors is False for _l, _o, with_vectors, _m in store.page_reads), store.page_reads
         assert store.purges and store.purges[-1][3] == "graph_llm_extraction", store.purges
         print("PASS all-binary phase uses bounded count pass and stored_count")
+
+    async def test_llm_phase_provenance_document_ids_include_all_source_points():
+        reset_llm()
+        SpyStructuredLLM.behavior = product_behavior
+        points = multi_chunk_points()
+        store = seed_store(points)
+        handler = make_handler(store)
+        stored = []
+
+        async def capture_store(tenant_id, relations, source=None, document_ids=None, concept_gen=None):
+            stored.append((source, list(document_ids or [])))
+
+        handler._store_concept_relations = capture_store
+        with patch.object(graphrag_handler, "StructuredLLM", SpyStructuredLLM):
+            outcome = await run_phase(handler)
+
+        expected_ids, _combined = reference_selection(points)
+        all_ids = sorted(pid for pid, _content, _metadata in points)
+        assert outcome["status"] == "done", outcome
+        assert len(expected_ids) < len(all_ids), (len(expected_ids), len(all_ids))
+        assert stored, "concept store was not called"
+        assert stored[0][0] == "a.pdf", stored
+        assert stored[0][1] == all_ids, (stored[0][1], all_ids)
+        assert store.page_reads, "no page read recorded"
+        assert all(limit is not None for limit, _o, _v, _m in store.page_reads), store.page_reads
+        assert all(with_vectors is False for _l, _o, with_vectors, _m in store.page_reads), store.page_reads
+        print("PASS LLM phase provenance document_ids include all source points")
+
+    async def test_llm_phase_all_binary_passes_all_document_ids():
+        reset_llm()
+        SpyStructuredLLM.behavior = product_behavior
+        points = binary_only_points()
+        store = seed_store(points)
+        handler = make_handler(store)
+        captured = {}
+
+        async def spy_extract(source, stored_points, stray_cat=None, gen=None, llm=None, stored_count=None,
+                              document_ids=None):
+            captured["source"] = source
+            captured["stored_points"] = list(stored_points)
+            captured["stored_count"] = stored_count
+            captured["document_ids"] = list(document_ids or [])
+            return await original_extract(source, stored_points, stray_cat=stray_cat, gen=gen, llm=llm,
+                                          stored_count=stored_count, document_ids=document_ids)
+
+        original_extract = handler._extract_concept_relations
+        handler._extract_concept_relations = spy_extract
+        with patch.object(graphrag_handler, "StructuredLLM", SpyStructuredLLM):
+            outcome = await run_phase(handler, source="bin.pdf")
+
+        all_ids = sorted(pid for pid, _content, _metadata in points)
+        assert outcome["status"] == "done", outcome
+        assert captured["stored_points"] == [], captured
+        assert captured["stored_count"] == 2, captured
+        assert captured["document_ids"] == all_ids, (captured["document_ids"], all_ids)
+        assert store.page_reads, "no page read recorded"
+        assert all(limit is not None for limit, _o, _v, _m in store.page_reads), store.page_reads
+        assert all(with_vectors is False for _l, _o, with_vectors, _m in store.page_reads), store.page_reads
+        print("PASS all-binary phase passes all document_ids")
+
+    async def test_recompute_provenance_document_ids_include_all_source_points():
+        reset_llm()
+        SpyStructuredLLM.behavior = product_behavior
+        points = multi_chunk_points() + [
+            ("u1", "Sourceless prose one.", {"chunk_index": 0}),
+            ("u2", "%PDF-1.5\n\x00 binary", {"chunk_index": 1}),
+            ("u3", "Sourceless prose two.", {"chunk_index": 2}),
+        ]
+        store = seed_store(points)
+        handler = make_handler(store)
+        stored = []
+
+        async def capture_store(tenant_id, relations, source=None, document_ids=None, concept_gen=None):
+            stored.append((source, list(document_ids or [])))
+
+        handler._store_concept_relations = capture_store
+
+        async def fake_sources(collection_name, limit=None, offset=None):
+            pairs = [("a.pdf", None)] if collection_name == DECLARATIVE else []
+            skip = int(offset) if offset and str(offset).isdigit() else 0
+            if limit is None:
+                return pairs[skip:], None
+            page = pairs[skip:skip + limit]
+            return page, (str(skip + len(page)) if len(page) == limit else None)
+
+        async def fake_sourceless_chat_ids(collection_name):
+            return [None] if collection_name == DECLARATIVE else []
+
+        async def fake_sourceless_points(collection_name, chat_id=None, page_size=None):
+            limit = page_size or 256
+            rows = [
+                types.SimpleNamespace(
+                    id=pid,
+                    payload={"id": pid, "page_content": doc["content"],
+                             "metadata": dict(doc["metadata"])},
+                    vector=None,
+                )
+                for pid, doc in sorted(store.docs.items())
+                if doc["collection"] == collection_name
+                and not doc["metadata"].get("source")
+                and doc["metadata"].get("chat_id") == chat_id
+            ]
+            for start in range(0, len(rows), limit):
+                yield rows[start:start + limit]
+
+        handler.get_all_tenant_sources = fake_sources
+        handler._sourceless_chat_ids = fake_sourceless_chat_ids
+        handler._iter_sourceless_points = fake_sourceless_points
+        with patch.object(graphrag_handler, "StructuredLLM", SpyStructuredLLM):
+            await handler.recompute_concept_relations(
+                types.SimpleNamespace(large_language_model=object()), gen="gen-1"
+            )
+
+        by_source = {source: ids for source, ids in stored}
+        known_all = sorted(pid for pid, _c, meta in points if meta.get("source") == "a.pdf")
+        unknown_all = sorted(pid for pid, _c, meta in points if not meta.get("source"))
+        assert set(by_source) == {"a.pdf", "unknown"}, by_source
+        assert by_source["a.pdf"] == known_all, (by_source["a.pdf"], known_all)
+        assert by_source["unknown"] == unknown_all, (by_source["unknown"], unknown_all)
+        assert len(by_source["a.pdf"]) == 26, len(by_source["a.pdf"])
+        assert len(by_source["unknown"]) == 3, len(by_source["unknown"])
+        assert store.page_reads, "no page read recorded"
+        assert all(limit is not None for limit, _o, _v, _m in store.page_reads), store.page_reads
+        assert all(with_vectors is False for _l, _o, with_vectors, _m in store.page_reads), store.page_reads
+        print("PASS recompute provenance document_ids include all source points")
 
     async def test_concept_write_batch_size_constant():
         assert graphrag_handler.CONCEPT_WRITE_BATCH_SIZE == 200, getattr(
@@ -999,6 +1126,9 @@ if __name__ == "__main__":
         test_select_source_text_prefix_matches_previous_selection_on_fixtures,
         test_llm_phase_uses_selector_no_get_source_points_no_vectors,
         test_llm_phase_all_binary_uses_bounded_count_pass,
+        test_llm_phase_provenance_document_ids_include_all_source_points,
+        test_llm_phase_all_binary_passes_all_document_ids,
+        test_recompute_provenance_document_ids_include_all_source_points,
         test_concept_write_batch_size_constant,
         test_store_concept_relations_batches_concepts_and_relations,
         test_store_concept_relations_batch_failure_propagates_and_retry_idempotent,
@@ -1092,6 +1222,115 @@ if __name__ == "__main__":
             print(f"  result={outcome_bin}")
             print(f"  llm_calls={SpyStructuredLLM.calls}")
             print(f"  page_read_limits={[(limit, o, v) for limit, o, v, _m in store_bin.page_reads]}")
+
+            reset_llm()
+            SpyStructuredLLM.behavior = product_behavior
+            store_prov = seed_store(points)
+            handler_prov = make_handler(store_prov)
+            captured_prov = []
+
+            async def capture_store(tenant_id, relations, source=None, document_ids=None, concept_gen=None):
+                captured_prov.append((source, list(document_ids or [])))
+
+            handler_prov._store_concept_relations = capture_store
+            with patch.object(graphrag_handler, "StructuredLLM", SpyStructuredLLM):
+                outcome_prov = await run_phase(handler_prov)
+            expected_ids, _ = reference_selection(points)
+            all_ids = sorted(pid for pid, _c, _m in points)
+            print("MANUAL QA scenario F (provenance document_ids vs LLM prefix)")
+            print(f"  result={outcome_prov}")
+            print(f"  prefix_count={len(expected_ids)}")
+            print(f"  document_ids_count={len(captured_prov[0][1]) if captured_prov else 0}")
+            print(f"  document_ids_equal_all_source={bool(captured_prov) and captured_prov[0][1] == all_ids}")
+            print(f"  page_read_limits={[(limit, o, v) for limit, o, v, _m in store_prov.page_reads]}")
+
+            reset_llm()
+            SpyStructuredLLM.behavior = product_behavior
+            points_r = multi_chunk_points() + [
+                ("u1", "Sourceless prose one.", {"chunk_index": 0}),
+                ("u2", "%PDF-1.5\n\x00 binary", {"chunk_index": 1}),
+                ("u3", "Sourceless prose two.", {"chunk_index": 2}),
+            ]
+            store_r = seed_store(points_r)
+            handler_r = make_handler(store_r)
+            captured_r = []
+
+            async def capture_store_r(tenant_id, relations, source=None, document_ids=None, concept_gen=None):
+                captured_r.append((source, list(document_ids or [])))
+
+            handler_r._store_concept_relations = capture_store_r
+
+            async def fake_sources_r(collection_name, limit=None, offset=None):
+                pairs = [("a.pdf", None)] if collection_name == DECLARATIVE else []
+                skip = int(offset) if offset and str(offset).isdigit() else 0
+                if limit is None:
+                    return pairs[skip:], None
+                page = pairs[skip:skip + limit]
+                return page, (str(skip + len(page)) if len(page) == limit else None)
+
+            async def fake_sourceless_chat_ids_r(collection_name):
+                return [None] if collection_name == DECLARATIVE else []
+
+            async def fake_sourceless_points_r(collection_name, chat_id=None, page_size=None):
+                limit = page_size or 256
+                rows = [
+                    types.SimpleNamespace(
+                        id=pid,
+                        payload={"id": pid, "page_content": doc["content"],
+                                 "metadata": dict(doc["metadata"])},
+                        vector=None,
+                    )
+                    for pid, doc in sorted(store_r.docs.items())
+                    if doc["collection"] == collection_name
+                    and not doc["metadata"].get("source")
+                    and doc["metadata"].get("chat_id") == chat_id
+                ]
+                for start in range(0, len(rows), limit):
+                    yield rows[start:start + limit]
+
+            handler_r.get_all_tenant_sources = fake_sources_r
+            handler_r._sourceless_chat_ids = fake_sourceless_chat_ids_r
+            handler_r._iter_sourceless_points = fake_sourceless_points_r
+            with patch.object(graphrag_handler, "StructuredLLM", SpyStructuredLLM):
+                await handler_r.recompute_concept_relations(
+                    types.SimpleNamespace(large_language_model=object()), gen="gen-1"
+                )
+            by_source_r = {source: ids for source, ids in captured_r}
+            print("MANUAL QA scenario G (recompute provenance document_ids)")
+            print(f"  known_prefix_count={len(reference_selection(points)[0])}")
+            print(f"  known_document_ids_count={len(by_source_r.get('a.pdf', []))}")
+            print(f"  unknown_document_ids_count={len(by_source_r.get('unknown', []))}")
+            print(
+                "  known_document_ids_equal_all_source="
+                f"{by_source_r.get('a.pdf') == sorted(pid for pid, _c, m in points_r if m.get('source') == 'a.pdf')}"
+            )
+            print(
+                "  unknown_document_ids_equal_all_source="
+                f"{by_source_r.get('unknown') == sorted(pid for pid, _c, m in points_r if not m.get('source'))}"
+            )
+
+            reset_llm()
+            SpyStructuredLLM.behavior = product_behavior
+            store_bin2 = seed_store(binary_only_points())
+            handler_bin2 = make_handler(store_bin2)
+            captured_bin = {}
+
+            async def spy_extract_bin(source, stored_points, stray_cat=None, gen=None, llm=None,
+                                      stored_count=None, document_ids=None):
+                captured_bin["document_ids"] = list(document_ids or [])
+                return await original_extract_bin(
+                    source, stored_points, stray_cat=stray_cat, gen=gen, llm=llm,
+                    stored_count=stored_count, document_ids=document_ids,
+                )
+
+            original_extract_bin = handler_bin2._extract_concept_relations
+            handler_bin2._extract_concept_relations = spy_extract_bin
+            with patch.object(graphrag_handler, "StructuredLLM", SpyStructuredLLM):
+                outcome_bin2 = await run_phase(handler_bin2, source="bin.pdf")
+            print("MANUAL QA scenario H (all-binary provenance document_ids)")
+            print(f"  result={outcome_bin2}")
+            print(f"  document_ids={captured_bin.get('document_ids')}")
+            print(f"  document_ids_count={len(captured_bin.get('document_ids', []))}")
         finally:
             if old is None:
                 os.environ.pop("CAT_INGESTION_POINT_BATCH_SIZE", None)

@@ -547,8 +547,16 @@ def test_recompute_runs_when_kg_off():
             vector=[],
         )]
 
+    async def points(collection_name, limit=None, offset=None, metadata=None, with_vectors=True):
+        return [types.SimpleNamespace(
+            id="doc1",
+            payload={"id": "doc1", "page_content": doc["content"], "metadata": {"source": "file.pdf"}},
+            vector=None,
+        )], None
+
     handler.get_all_tenant_sources = sources
     handler.select_source_text_prefix = prefix
+    handler.get_all_tenant_points = points
 
     with patch.object(
         type(handler), "_extract_concept_relations", new=AsyncMock()

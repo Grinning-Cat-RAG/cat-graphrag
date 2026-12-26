@@ -175,19 +175,27 @@ class _GraphPhase(IngestionPhase):
         if file_manager is not None:
             try:
                 docs, _ = await asyncio.to_thread(
-                    chunks.read_chunks, file_manager, source.agent_id, source.chat_id, source.name,
+                    chunks.read_chunks_payload, file_manager, source.agent_id, source.chat_id, source.name,
                 )
                 return next((doc.metadata.get("hash") for doc in docs if doc.metadata.get("hash")), None)
             except Exception:  # noqa: BLE001 - no stored chunks: fall back to the stored Document metadata
                 pass
         try:
-            points = await handler.get_source_points(collection_of(source), source.name, source.chat_id)
+            pages = handler.iter_source_points(
+                collection_of(source), source.name, source.chat_id, with_vectors=False
+            )
+            try:
+                async for page in pages:
+                    for point in page:
+                        metadata = (getattr(point, "payload", None) or {}).get("metadata") or {}
+                        if metadata.get("hash"):
+                            return metadata["hash"]
+            finally:
+                aclose = getattr(pages, "aclose", None)
+                if callable(aclose):
+                    await aclose()
         except Exception:  # noqa: BLE001 - a read failure is a miss, never a failure of the phase
             return None
-        for point in points:
-            metadata = (getattr(point, "payload", None) or {}).get("metadata") or {}
-            if metadata.get("hash"):
-                return metadata["hash"]
         return None
 
     async def _donor_handler(self, donor: ReuseDonor, source: IngestionSource, cat):

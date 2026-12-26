@@ -259,6 +259,86 @@ if __name__ == "__main__":
         concept.upstream_reuse_keys = {"parsing_chunking": "p1"}
         assert await concept.reuse_key(source_a, cat) is None, "missing spacy/embedding key must disable reuse"
 
+    async def test_source_hash_uses_payload_and_bounded_pages():
+        async with Env() as env:
+            phase = phases_mod.GraphSpacyPhase()
+            source = IngestionSource(env.agent, None, "h.pdf")
+            env.rh._pending_chunks = None
+
+            reads = []
+            original_get = env.handler.get_all_tenant_points
+
+            async def spy_get(collection_name, limit=None, offset=None, metadata=None, with_vectors=True):
+                reads.append((limit, offset, with_vectors))
+                return await original_get(
+                    collection_name, limit=limit, offset=offset, metadata=metadata,
+                    with_vectors=with_vectors,
+                )
+
+            async def forbidden_get_source_points(*args, **kwargs):
+                raise AssertionError("_source_hash must not call get_source_points")
+
+            env.handler.get_all_tenant_points = spy_get
+            env.handler.get_source_points = forbidden_get_source_points
+
+            payload_calls = []
+            original_payload = chunks.read_chunks_payload
+            original_read_chunks = chunks.read_chunks
+
+            def spy_payload(*args, **kwargs):
+                payload_calls.append(args)
+                return original_payload(*args, **kwargs)
+
+            def forbidden_read_chunks(*args, **kwargs):
+                raise AssertionError("_source_hash must not call read_chunks")
+
+            chunks.read_chunks_payload = spy_payload
+            chunks.read_chunks = forbidden_read_chunks
+            old_batch = os.environ.get("CAT_INGESTION_POINT_BATCH_SIZE")
+            os.environ["CAT_INGESTION_POINT_BATCH_SIZE"] = "1"
+            try:
+                # 1. Stored chunks payload: hash from the payload, no point reads, no read_chunks.
+                docs = [LangChainDocument(page_content="hello", metadata={"hash": "hash-file"})]
+                chunks.write_chunks(env.cat.file_manager, env.agent, None, "f.pdf", docs, [])
+                file_source = IngestionSource(env.agent, None, "f.pdf")
+                file_hash = await phase._source_hash(file_source, env.cat, env.handler)
+                assert file_hash == "hash-file", file_hash
+                assert payload_calls, "read_chunks_payload was not used"
+                assert reads == [], f"file payload path must not read points: {reads}"
+
+                # 2. No stored chunks: bounded paged point fallback, stops at the first hash.
+                env.store.docs["h1"] = {
+                    "collection": gf.DECLARATIVE,
+                    "content": "first",
+                    "metadata": {"source": "h.pdf", "chunk_index": 0},
+                    "vector": [1.0, 1.0],
+                }
+                env.store.docs["h2"] = {
+                    "collection": gf.DECLARATIVE,
+                    "content": "second",
+                    "metadata": {"source": "h.pdf", "chunk_index": 1, "hash": "hash-2"},
+                    "vector": [1.0, 1.0],
+                }
+                env.store.docs["h3"] = {
+                    "collection": gf.DECLARATIVE,
+                    "content": "third",
+                    "metadata": {"source": "h.pdf", "chunk_index": 2, "hash": "hash-3"},
+                    "vector": [1.0, 1.0],
+                }
+                point_hash = await phase._source_hash(source, env.cat, env.handler)
+                assert point_hash == "hash-2", point_hash
+                assert reads, "no point read recorded"
+                assert all(limit is not None and limit <= 1 for limit, _o, _v in reads), reads
+                assert all(with_vectors is False for _l, _o, with_vectors in reads), reads
+                assert len(reads) == 2, f"must stop at the first hash: {reads}"
+            finally:
+                chunks.read_chunks_payload = original_payload
+                chunks.read_chunks = original_read_chunks
+                if old_batch is None:
+                    os.environ.pop("CAT_INGESTION_POINT_BATCH_SIZE", None)
+                else:
+                    os.environ["CAT_INGESTION_POINT_BATCH_SIZE"] = old_batch
+
     # ── happy path: two identical-content sources ───────────────────────────
     async def test_two_identical_sources_clone_the_graph():
         async with Env() as env:
@@ -1881,6 +1961,181 @@ if __name__ == "__main__":
             assert source_env.store.actual_for(source_ids, "b.pdf") == source_env.store.expected_for(
                 source_ids, False,
             )
+
+    async def manual_qa():
+        async with Env() as env:
+            phase = phases_mod.GraphSpacyPhase()
+            source = IngestionSource(env.agent, None, "h.pdf")
+            env.rh._pending_chunks = None
+            reads = []
+            original_get = env.handler.get_all_tenant_points
+
+            async def spy_get(collection_name, limit=None, offset=None, metadata=None, with_vectors=True):
+                reads.append((limit, offset, with_vectors))
+                return await original_get(
+                    collection_name, limit=limit, offset=offset, metadata=metadata,
+                    with_vectors=with_vectors,
+                )
+
+            env.handler.get_all_tenant_points = spy_get
+            payload_calls = []
+            read_chunks_calls = []
+            original_payload = chunks.read_chunks_payload
+            original_read_chunks = chunks.read_chunks
+
+            def spy_payload(*args, **kwargs):
+                payload_calls.append(args)
+                return original_payload(*args, **kwargs)
+
+            def spy_read_chunks(*args, **kwargs):
+                read_chunks_calls.append(args)
+                return original_read_chunks(*args, **kwargs)
+
+            chunks.read_chunks_payload = spy_payload
+            chunks.read_chunks = spy_read_chunks
+            old_batch = os.environ.get("CAT_INGESTION_POINT_BATCH_SIZE")
+            os.environ["CAT_INGESTION_POINT_BATCH_SIZE"] = "1"
+            try:
+                docs = [LangChainDocument(page_content="hello", metadata={"hash": "hash-file"})]
+                chunks.write_chunks(env.cat.file_manager, env.agent, None, "f.pdf", docs, [])
+                file_source = IngestionSource(env.agent, None, "f.pdf")
+                file_hash = await phase._source_hash(file_source, env.cat, env.handler)
+                file_reads = list(reads)
+                reads.clear()
+                env.store.docs["h1"] = {
+                    "collection": gf.DECLARATIVE,
+                    "content": "first",
+                    "metadata": {"source": "h.pdf", "chunk_index": 0},
+                    "vector": [1.0, 1.0],
+                }
+                env.store.docs["h2"] = {
+                    "collection": gf.DECLARATIVE,
+                    "content": "second",
+                    "metadata": {"source": "h.pdf", "chunk_index": 1, "hash": "hash-2"},
+                    "vector": [1.0, 1.0],
+                }
+                env.store.docs["h3"] = {
+                    "collection": gf.DECLARATIVE,
+                    "content": "third",
+                    "metadata": {"source": "h.pdf", "chunk_index": 2, "hash": "hash-3"},
+                    "vector": [1.0, 1.0],
+                }
+                point_hash = await phase._source_hash(source, env.cat, env.handler)
+                point_reads = list(reads)
+            finally:
+                chunks.read_chunks_payload = original_payload
+                chunks.read_chunks = original_read_chunks
+                if old_batch is None:
+                    os.environ.pop("CAT_INGESTION_POINT_BATCH_SIZE", None)
+                else:
+                    os.environ["CAT_INGESTION_POINT_BATCH_SIZE"] = old_batch
+            print("MANUAL QA _source_hash")
+            print(f"  file_payload_hash={file_hash}")
+            print(f"  file_payload_read_chunks_payload_calls={len(payload_calls)}")
+            print(f"  file_payload_read_chunks_calls={len(read_chunks_calls)}")
+            print(f"  file_payload_point_reads={file_reads}")
+            print(f"  point_fallback_hash={point_hash}")
+            print(f"  point_fallback_read_limits={point_reads}")
+            print(f"  point_fallback_all_limits_finite={all(limit is not None for limit, _o, _v in point_reads)}")
+            print(f"  point_fallback_all_no_vectors={all(v is False for _l, _o, v in point_reads)}")
+            print(f"  point_fallback_read_chunks_calls={len(read_chunks_calls)}")
+
+    async def adversarial():
+        async with Env() as env:
+            phase = phases_mod.GraphSpacyPhase()
+            env.rh._pending_chunks = None
+            reads = []
+            original_get = env.handler.get_all_tenant_points
+
+            async def spy_get(collection_name, limit=None, offset=None, metadata=None, with_vectors=True):
+                reads.append((limit, offset, with_vectors))
+                return await original_get(
+                    collection_name, limit=limit, offset=offset, metadata=metadata,
+                    with_vectors=with_vectors,
+                )
+
+            env.handler.get_all_tenant_points = spy_get
+            old_batch = os.environ.get("CAT_INGESTION_POINT_BATCH_SIZE")
+            os.environ["CAT_INGESTION_POINT_BATCH_SIZE"] = "1"
+            try:
+                print("ADVERSARIAL malformed input: missing chunks file")
+                source = IngestionSource(env.agent, None, "missing.pdf")
+                env.store.docs["m1"] = {
+                    "collection": gf.DECLARATIVE,
+                    "content": "first",
+                    "metadata": {"source": "missing.pdf", "chunk_index": 0},
+                    "vector": [1.0, 1.0],
+                }
+                env.store.docs["m2"] = {
+                    "collection": gf.DECLARATIVE,
+                    "content": "second",
+                    "metadata": {"source": "missing.pdf", "chunk_index": 1, "hash": "hash-m2"},
+                    "vector": [1.0, 1.0],
+                }
+                missing_hash = await phase._source_hash(source, env.cat, env.handler)
+                print(f"  hash={missing_hash}")
+                print(f"  point_read_limits={reads}")
+                print(f"  all_limits_finite={all(limit is not None for limit, _o, _v in reads)}")
+                print(f"  all_no_vectors={all(v is False for _l, _o, v in reads)}")
+
+                print("ADVERSARIAL malformed input: no hash anywhere")
+                reads.clear()
+                source_none = IngestionSource(env.agent, None, "nohash.pdf")
+                env.store.docs["n1"] = {
+                    "collection": gf.DECLARATIVE,
+                    "content": "first",
+                    "metadata": {"source": "nohash.pdf", "chunk_index": 0},
+                    "vector": [1.0, 1.0],
+                }
+                none_hash = await phase._source_hash(source_none, env.cat, env.handler)
+                print(f"  hash={none_hash}")
+                print(f"  point_read_limits={reads}")
+
+                print("ADVERSARIAL stale state: stale donor hash raises ReuseStale")
+                await env.upload("a.pdf", ["Alice met Bob"])
+                donor_ids = env.store.scoped_doc_ids("a.pdf", gf.DECLARATIVE, None)
+                donor_doc = env.store.docs[next(iter(donor_ids))]
+                hash_a = donor_doc["metadata"]["hash"]
+                env.store.docs["b-doc-0"] = {
+                    "collection": gf.DECLARATIVE,
+                    "content": donor_doc["content"],
+                    "metadata": {"source": "b.pdf", "chunk_index": 0, "hash": hash_a},
+                    "vector": [1.0, 1.0],
+                }
+                env.rh._pending_chunks = (
+                    "b.pdf",
+                    [LangChainDocument(page_content=donor_doc["content"], metadata={"hash": hash_a})],
+                    [],
+                    b"Alice met Bob",
+                )
+                for d in donor_ids:
+                    env.store.docs[d]["metadata"]["hash"] = "stale"
+                donor = ReuseDonor(env.agent, None, "a.pdf")
+                source_b = IngestionSource(env.agent, None, "b.pdf")
+                try:
+                    await phases_mod.GraphSpacyPhase().copy(donor, source_b, env.cat)
+                    print("  outcome=unexpected-success")
+                except ReuseStale:
+                    print("  outcome=ReuseStale")
+                print(f"  writes={env.store.writes}")
+
+                print("ADVERSARIAL misleading success output: actual outputs")
+                print(f"  missing_chunks_hash_is_real={missing_hash == 'hash-m2'}")
+                print(f"  no_hash_returns_none={none_hash is None}")
+                print("ADVERSARIAL long-running: none (no long-running operation in this remediation)")
+            finally:
+                if old_batch is None:
+                    os.environ.pop("CAT_INGESTION_POINT_BATCH_SIZE", None)
+                else:
+                    os.environ["CAT_INGESTION_POINT_BATCH_SIZE"] = old_batch
+
+    if "--adversarial" in sys.argv:
+        asyncio.run(adversarial())
+        sys.exit(0)
+
+    if "--manual-qa" in sys.argv:
+        asyncio.run(manual_qa())
+        sys.exit(0)
 
     tests = [
         v for k, v in dict(globals()).items()

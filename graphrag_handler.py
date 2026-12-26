@@ -1948,6 +1948,20 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 return
             offset = next_offset
 
+    @staticmethod
+    async def _collect_document_ids(pages) -> List[str]:
+        """All document ids of an async page iterator (bounded metadata-only pages, ids only)."""
+        ids: List[str] = []
+        try:
+            async for page in pages:
+                ids.extend(str(p.id) for p in page if getattr(p, "id", None))
+                del page
+        finally:
+            aclose = getattr(pages, "aclose", None)
+            if callable(aclose):
+                await aclose()
+        return ids
+
     async def _select_text_prefix_from_pages(
         self, pages_factory, max_chars: int = 12000
     ) -> List[PointStruct]:
@@ -2323,16 +2337,21 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         """
         points = await self.select_source_text_prefix(collection_name, source, chat_id)
         stored_count: Optional[int] = None
+        document_ids: List[str] = []
+        ids_collected = False
         if not points:
             # No usable text: a bounded metadata-only pass counts the source's stored points so the
             # all-binary/card case keeps the same ``empty-extraction`` warning with the real count,
-            # while a source with no stored point stays the same error.
+            # while a source with no stored point stays the same error. The same pass collects the
+            # source's document ids for provenance.
             count = 0
             async for page in self.iter_source_points(
                 collection_name, source, chat_id, with_vectors=False, page_size=_point_batch_size()
             ):
                 count += len(page)
+                document_ids.extend(str(p.id) for p in page if getattr(p, "id", None))
                 del page
+            ids_collected = True
             if count == 0:
                 return {"status": "error", "reason": f"no stored points for source '{source}'"}
             stored_count = count
@@ -2344,8 +2363,18 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         if not self._enable_concept_relations:
             return {"status": "skipped", "reason": "concept-relations extraction disabled"}
 
+        if not ids_collected:
+            # Provenance covers ALL source documents, not only the selected LLM prefix: a bounded
+            # metadata-only pass collects the ids (no content, no vectors).
+            document_ids = await self._collect_document_ids(
+                self.iter_source_points(
+                    collection_name, source, chat_id, with_vectors=False,
+                    page_size=_point_batch_size(),
+                )
+            )
+
         outcome = await self._extract_concept_relations(
-            source, points, stray_cat=cat, stored_count=stored_count
+            source, points, stray_cat=cat, stored_count=stored_count, document_ids=document_ids
         )
         return outcome if isinstance(outcome, dict) else {"status": "done"}
 
@@ -3326,15 +3355,24 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 "confidence": entity.confidence,
             })
 
-        # Batch-embed all entity names in one call, on the core's ingestion lane
-        # (part of an ingestion: de-prioritized threads, never the chats' ones)
+        # Batch-embed the entity names in slices of embed_batch_size(), on the
+        # core's ingestion lane (part of an ingestion: de-prioritized threads,
+        # never the chats' ones). The 1:1 entity/embedding mapping and order are
+        # preserved; a failure in any slice leaves every embedding unset.
         if self._enable_entity_embeddings and self._embedder is not None:
             try:
                 from cat.rabbit_hole import run_in_ingestion_executor
 
-                names = [ent["name"] for ent in entities_batch]
-                embeddings = await run_in_ingestion_executor(self._embedder.embed_documents, names)
-                for ent, emb in zip(entities_batch, embeddings):
+                batch_size = _embed_batch_size()
+                assignments = []
+                for start in range(0, len(entities_batch), batch_size):
+                    slice_entities = entities_batch[start:start + batch_size]
+                    names = [ent["name"] for ent in slice_entities]
+                    embeddings = await run_in_ingestion_executor(
+                        self._embedder.embed_documents, names
+                    )
+                    assignments.extend(zip(slice_entities, embeddings))
+                for ent, emb in assignments:
                     if self._is_valid_vector(emb):
                         ent["embedding"] = emb
                     else:
@@ -6517,13 +6555,16 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         gen: str | None = None,
         llm=None,
         stored_count: Optional[int] = None,
+        document_ids: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Run LLM concept/relation extraction for one source.
 
         ``stored_points`` is the selector output (the ordered prefix of the source's usable
         text points); ``stored_count`` is the source's real stored point count when the selector
         returned nothing (all-binary/card source), so the empty-extraction warning keeps the real
-        count. Defaults to ``len(stored_points)``.
+        count. Defaults to ``len(stored_points)``. ``document_ids`` is the full list of the
+        source's stored document ids for provenance (PROVENANCE edges and ``source_documents``
+        metadata); when omitted it falls back to the ids of ``stored_points``.
 
         Returns a ``PhaseResult``-compatible dict: ``{"status": "done"}`` with
         the extracted product on success, ``{"status": "not_ready"}`` for a
@@ -6660,8 +6701,13 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
 
         # Every concept created from this source is provenance-linked to the
         # documents (the file's chunks) that produced it, so the deletion
-        # cascade can prune it when ALL of them are gone.
-        document_ids = [p.id for p in stored_points if getattr(p, "id", None)]
+        # cascade can prune it when ALL of them are gone. The caller passes
+        # every source document id (the LLM text is only the selected prefix);
+        # direct callers without it fall back to the stored points' ids.
+        if document_ids is None:
+            document_ids = [p.id for p in stored_points if getattr(p, "id", None)]
+        else:
+            document_ids = list(document_ids)
 
         # The store tags every node/edge with the config generation: the
         # recompute path (todo 12) passes its target gen explicitly, while the
@@ -7535,24 +7581,43 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             else:
                 payloads = await self.select_source_text_prefix(collection, source, chat_id)
             stored_count: Optional[int] = None
+            document_ids: List[str] = []
+            ids_collected = False
             if not payloads:
                 # No usable text: a bounded metadata-only pass counts the source's stored points so
                 # the all-binary/card case keeps the same ``empty-extraction`` warning with the real
-                # count (the same rule as ``run_llm_extraction_phase``).
+                # count (the same rule as ``run_llm_extraction_phase``). The same pass collects the
+                # source's document ids for provenance.
                 count = 0
                 if source == "unknown":
-                    async for page in self._iter_sourceless_points(collection, chat_id):
+                    async for page in self._iter_sourceless_points(collection, chat_id, page_size=batch):
                         count += len(page)
+                        document_ids.extend(str(p.id) for p in page if getattr(p, "id", None))
                         del page
                 else:
                     async for page in self.iter_source_points(
                         collection, source, chat_id, with_vectors=False, page_size=batch
                     ):
                         count += len(page)
+                        document_ids.extend(str(p.id) for p in page if getattr(p, "id", None))
                         del page
                 stored_count = count
+                ids_collected = True
+            if not ids_collected:
+                # Provenance covers ALL source documents, not only the selected LLM prefix.
+                if source == "unknown":
+                    document_ids = await self._collect_document_ids(
+                        self._iter_sourceless_points(collection, chat_id, page_size=batch)
+                    )
+                else:
+                    document_ids = await self._collect_document_ids(
+                        self.iter_source_points(
+                            collection, source, chat_id, with_vectors=False, page_size=batch
+                        )
+                    )
             outcome = await self._extract_concept_relations(
-                source, payloads, stray_cat, gen=gen, stored_count=stored_count
+                source, payloads, stray_cat, gen=gen, stored_count=stored_count,
+                document_ids=document_ids,
             )
             if isinstance(outcome, dict) and outcome.get("status") != "done":
                 log.error(

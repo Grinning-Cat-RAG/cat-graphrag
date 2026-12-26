@@ -660,13 +660,15 @@ if __name__ == "__main__":
     def install_extract_spy(handler, outcome=None):
         calls = []
 
-        async def extract(source, points, stray_cat=None, gen=None, llm=None, stored_count=None):
+        async def extract(source, points, stray_cat=None, gen=None, llm=None, stored_count=None,
+                          document_ids=None):
             calls.append({
                 "source": source,
                 "ids": [p.id for p in points],
                 "chat_ids": sorted({(p.payload.get("metadata") or {}).get("chat_id") for p in points}, key=str),
                 "gen": gen,
                 "stored_count": stored_count,
+                "document_ids": list(document_ids or []),
             })
             return outcome if outcome is not None else {"status": "done"}
 
@@ -985,6 +987,29 @@ if __name__ == "__main__":
         assert all(limit == 2 and with_vectors is False for _, limit, _, with_vectors, _ in calls["points"]), calls["points"]
         assert len(extract_calls) == 1
         assert extract_calls[0]["ids"] == ["big-0", "big-1", "big-2", "big-3"], extract_calls[0]["ids"]
+
+    def test_recompute_provenance_document_ids_include_all_source_points():
+        graph = TenantGraph()
+        graph.add_doc("d1", AGENT, DECLARATIVE, "Alice one", {"source": "a.pdf", "chunk_index": 0})
+        graph.add_doc("d2", AGENT, DECLARATIVE, "Alice two", {"source": "a.pdf", "chunk_index": 1})
+        graph.add_doc("d3", AGENT, DECLARATIVE, "Alice three", {"source": "a.pdf", "chunk_index": 2})
+        graph.add_doc("d4", AGENT, DECLARATIVE, "%PDF-1.5\n\x00 binary", {"source": "a.pdf", "chunk_index": 3})
+        graph.add_doc("d5", AGENT, DECLARATIVE, "# CATALOGUE CARD\n## Initial page\nCARD BODY",
+                      {"source": "a.pdf", "chunk_index": 4})
+        graph.add_doc("d6", AGENT, DECLARATIVE, "Sourceless prose", {"chunk_index": 0})
+        graph.add_doc("d7", AGENT, DECLARATIVE, "%PDF-1.5\n\x00 binary", {"chunk_index": 1})
+        handler = make_handler(graph)
+        install_recompute_store(handler, graph)
+        calls = install_extract_spy(handler)
+        with env_batch(point=2):
+            asyncio.run(handler.recompute_concept_relations(types.SimpleNamespace(), gen="gen-1"))
+        by_source = {(c["source"], tuple(c["chat_ids"])): c for c in calls}
+        known = by_source[("a.pdf", (None,))]
+        assert known["ids"] == ["d1", "d2", "d3"], known["ids"]
+        assert known["document_ids"] == ["d1", "d2", "d3", "d4", "d5"], known["document_ids"]
+        unknown = by_source[("unknown", (None,))]
+        assert unknown["ids"] == ["d6"], unknown["ids"]
+        assert unknown["document_ids"] == ["d6", "d7"], unknown["document_ids"]
 
     def test_recompute_never_loads_all_documents_content():
         graph = TenantGraph()

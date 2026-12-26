@@ -143,7 +143,8 @@ if __name__ == "__main__":
 
         calls = []
 
-        async def extract(source, points, stray_cat=None, gen=None, llm=None, stored_count=None):
+        async def extract(source, points, stray_cat=None, gen=None, llm=None, stored_count=None,
+                          document_ids=None):
             calls.append((source, sorted(p.id for p in points), {p.payload["metadata"].get("chat_id") for p in points}))
             return {"status": "done"}
 
