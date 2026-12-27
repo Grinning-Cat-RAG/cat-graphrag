@@ -724,6 +724,8 @@ if __name__ == "__main__":
         seeder = make_handler(graph)
         set_status(INGESTION_ROW)
         await seeder.add_points_to_tenant(collection, points)
+        meta = (points[0].payload or {}).get("metadata", {}) or {}
+        await seeder.finalize_source_graph(collection, meta.get("source"), meta.get("chat_id"))
         await _drain(seeder)
         graph.extraction_calls.clear()
         graph.extraction_groups.clear()
@@ -744,6 +746,7 @@ if __name__ == "__main__":
             formulas=[False, False, True],
         )
         await handler.add_points_to_tenant(DECLARATIVE, points)
+        await handler.finalize_source_graph(DECLARATIVE, "a.pdf")
         await _drain(handler)
         expected = expected_dump(points, "a.pdf", DECLARATIVE)
         dump = canonical_dump(graph, "a.pdf", DECLARATIVE)
@@ -819,6 +822,7 @@ if __name__ == "__main__":
             ),
         ]
         await handler.add_points_to_tenant(DECLARATIVE, points)
+        await handler.finalize_source_graph(DECLARATIVE, "z.pdf")
         await _drain(handler)
         assert graph.docs["zero-0"]["vector"] is None, graph.docs["zero-0"]
         assert graph.docs["valid-1"]["vector"] == [1.0, 2.0], graph.docs["valid-1"]
@@ -830,6 +834,7 @@ if __name__ == "__main__":
         handler_missing = make_handler(missing)
         set_status(INGESTION_ROW)
         await handler_missing.add_points_to_tenant(DECLARATIVE, points)
+        await handler_missing.finalize_source_graph(DECLARATIVE, "z.pdf")
         await _drain(handler_missing)
         assert missing.docs == {}, missing.docs
         assert missing.part_of == set() and missing.next_edges == set(), (missing.part_of, missing.next_edges)
@@ -872,6 +877,7 @@ if __name__ == "__main__":
         set_status(INGESTION_ROW)
         await handler.add_points_to_tenant(DECLARATIVE, points[:2])
         await handler.add_points_to_tenant(DECLARATIVE, points[2:])
+        await handler.finalize_source_graph(DECLARATIVE, "a.pdf")
         await _drain(handler)
         assert ("a.pdf-kb-1", "a.pdf-kb-2") in graph.next_edges, graph.next_edges
         print("PASS test_multi_batch_derived_graph_links_across_batches")
@@ -1095,6 +1101,7 @@ if __name__ == "__main__":
         handler_one = make_handler(graph_one)
         set_status(INGESTION_ROW)
         await handler_one.add_points_to_tenant(DECLARATIVE, points)
+        await handler_one.finalize_source_graph(DECLARATIVE, "a.pdf")
         await _drain(handler_one)
 
         graph_two = FakeGraph()
@@ -1103,6 +1110,7 @@ if __name__ == "__main__":
         set_status(INGESTION_ROW)
         await handler_two.add_points_to_tenant(DECLARATIVE, points[:3])
         await handler_two.add_points_to_tenant(DECLARATIVE, points[3:])
+        await handler_two.finalize_source_graph(DECLARATIVE, "a.pdf")
         await _drain(handler_two)
 
         dump_one = canonical_dump(graph_one, "a.pdf", DECLARATIVE)
@@ -1257,6 +1265,7 @@ if __name__ == "__main__":
             assert graph.sourcefiles == set(), "the derived graph must not be built after a failed batch"
             graph.fail_document_write_on_call = None
             await handler.add_points_to_tenant(DECLARATIVE, points)
+            await handler.finalize_source_graph(DECLARATIVE, "a.pdf")
             await _drain(handler)
             expected = expected_dump(points, "a.pdf", DECLARATIVE)
             dump = canonical_dump(graph, "a.pdf", DECLARATIVE)
@@ -1452,6 +1461,7 @@ if __name__ == "__main__":
                                               "metadata": {"source": "z.pdf", "chunk_index": 1}},
                             vector=[1.0, 2.0]),
             ])
+            await handler.finalize_source_graph(DECLARATIVE, "z.pdf")
             await _drain(handler)
             print(f"  zero_vector_stored_without_embedding={graph.docs['zero']['vector'] is None}")
             print(f"  zero_norm_dropped={getattr(handler, '_zero_norm_dropped', 0)}")
@@ -1466,6 +1476,7 @@ if __name__ == "__main__":
                                               "metadata": {"source": "m.pdf", "chunk_index": 0}},
                             vector=[1.0, 2.0]),
             ])
+            await handler_missing.finalize_source_graph(DECLARATIVE, "m.pdf")
             await _drain(handler_missing)
             print(f"  documents_created={len(missing.docs)}")
             print(f"  derived_edges={len(missing.part_of) + len(missing.next_edges) + len(missing.has_summary)}")

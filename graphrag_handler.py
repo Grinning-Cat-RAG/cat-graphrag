@@ -412,6 +412,22 @@ def _stored_metadata(raw: Any) -> Dict:
     return {k: v for k, v in raw.items() if k != "tenant_id"}
 
 
+def _document_metadata(metadata: Optional[Dict]) -> Dict:
+    """The metadata stored on a Neo4j Document row: a shallow copy of the caller's metadata without
+    ``source_chunks``.
+
+    The full source element list (``source_chunks``) is already summarized by ``page_start``/``page_end`` and
+    remains in the chunks artifact; persisting it on every Document row made each row carry the whole source (e.g.
+    a 1.4 MB book per chunk) and made the derived-graph index read blow up Neo4j's heap. No in-tree consumer reads
+    ``source_chunks`` from a stored point: RITA uses ``page_start``/``page_end``, the core and GraphRAG never
+    reference it, and cat_alog strips it from catalogue cards. Every other key is kept and the caller's dict is
+    never mutated.
+    """
+    if not isinstance(metadata, dict):
+        return {}
+    return {k: v for k, v in metadata.items() if k != "source_chunks"}
+
+
 def _diagnose_default_tokenizer(text: str) -> int:
     """Conservative character-based token estimate used when the embedder exposes no tokenizer."""
     return max(1, len(text) // 3)
@@ -1686,7 +1702,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         row = {
             "id": point_id,
             "content": content,
-            "metadata": json.dumps(metadata or {}),
+            "metadata": json.dumps(_document_metadata(metadata)),
             "vector": vector_list,
             "vector_valid": vector_valid,
             "metadata_dict": metadata,
@@ -4203,7 +4219,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             rows.append({
                 "id": point_id,
                 "content": content,
-                "metadata": json.dumps(metadata),
+                "metadata": json.dumps(_document_metadata(metadata)),
                 "vector": vector_list,
                 "vector_valid": vector_valid,
                 "metadata_dict": metadata,
@@ -4243,6 +4259,16 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 staging_by_source.setdefault(key, []).append(is_staging)
         for (source, chat_id), src_points in sources.items():
             if all(staging_by_source[(source, chat_id)]):
+                continue
+            # The ingestion/reindex embedding route (``_ROUTE_PHASE``) builds the derived graph ONCE after the last
+            # batch: the core calls ``finalize_source_graph`` after every batch is stored and the stale points are
+            # gone. Every other route (outside writes, memory API, mixed/unknown) keeps the per-call build.
+            non_staging_routes = {
+                routes[_route_key((point.payload or {}).get("metadata") or {})]
+                for point, is_staging in zip(src_points, staging_by_source[(source, chat_id)])
+                if not is_staging
+            }
+            if non_staging_routes == {_ROUTE_PHASE}:
                 continue
             await self.create_derived_graph_for_source(
                 source, src_points, chat_id, collection_name=collection_name
@@ -6099,10 +6125,19 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             return None
         return {"must": [{"key": k, "match": {"value": v}} for k, v in filter_dict.items()]}
 
+    async def finalize_source_graph(
+        self, collection_name: str, source: str, chat_id: Optional[str] = None
+    ) -> None:
+        """Build the derived structure graph of a source once, after the core's embedding phase stored every batch
+        and deleted the stale points (the ingestion route skips the per-batch build)."""
+        await self.create_derived_graph_for_source(
+            source, [], chat_id, collection_name=collection_name
+        )
+
     async def create_derived_graph_for_source(
         self,
         source: str,
-        stored_points: List[PointStruct],
+        stored_points: Optional[List[PointStruct]] = None,
         chat_id: Optional[str] = None,
         collection_name: Optional[str] = None,
     ) -> None:
@@ -6119,6 +6154,12 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         Paragraph / FormulaChunk / CHILD_OF / HAS_SUMMARY graph as one call.
         Every write is an idempotent MERGE.
 
+        ``stored_points`` is optional: the ingestion route calls
+        ``finalize_source_graph`` with no points after the last embedding batch
+        and the structure is built from the store index; the passed points are
+        only the fallback when the store returns no rows (e.g. a fake session in
+        the unit harnesses).
+
         Always created (require only source; ordering uses start_index when the
         chunker provides it, falling back to chunk_index, and finally to the
         arrival order of the points):
@@ -6132,12 +6173,11 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
           - :FormulaChunk label on documents with has_formula=true
           - [:HAS_SUMMARY] from SourceFile to the CATALOG card
         """
-        if not stored_points:
-            return
-
         await self._ensure_connected()
         tenant_id = self.agent_id
         key = provenance_key(source, chat_id)
+        formula_ids: List[str] = []
+        child_pairs: List[Dict[str, Any]] = []
 
         # LOCK SCOPE: only the Neo4j derived-graph writes (steps 1-7)
         # run under the tenant write lock. Step 8 (LLM concept
@@ -6152,7 +6192,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 index_rows = await self._source_document_index(
                     session, source, chat_id, collection_name
                 )
-                regular_points, catalogue_id = self._derived_index(index_rows, stored_points)
+                regular_points, catalogue_id = self._derived_index(index_rows, stored_points or [])
                 if not regular_points:
                     return
                 regular_points.sort(
@@ -6318,11 +6358,12 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
 
     @staticmethod
     def _derived_index(
-        index_rows: List[Dict[str, Any]], stored_points: List[PointStruct]
+        index_rows: List[Dict[str, Any]], stored_points: Optional[List[PointStruct]] = None
     ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
         """The ordered document index of the derived graph: the store's rows when present, else the passed points."""
         catalogue_id: Optional[str] = None
         regular_points: List[Dict[str, Any]] = []
+        stored_points = stored_points or []
         if index_rows:
             for row in index_rows:
                 meta = row["metadata"]

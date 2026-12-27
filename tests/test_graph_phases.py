@@ -450,8 +450,10 @@ if __name__ == "__main__":
                 return _Result()
 
         handler._get_session = lambda: _Session()
-        await handler.create_derived_graph_for_source("e.pdf", [])  # nothing stored: nothing to build
-        assert queries == []
+        await handler.create_derived_graph_for_source("e.pdf", [])  # no stored points and no index rows: no structure
+        assert not any("MERGE" in q for q in queries), queries
+        assert any("RETURN d.id AS id, d.metadata AS metadata" in q for q in queries), queries
+        queries.clear()
         card = PointStruct(id="c", payload={"page_content": "x", "metadata": {"is_catalogue_card": True}}, vector=[])
         await handler.create_derived_graph_for_source("e.pdf", [card])  # only the card: no structure
         assert not any("MERGE" in q for q in queries), queries
