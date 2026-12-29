@@ -375,6 +375,24 @@ if __name__ == "__main__":
         assert graphrag_handler._document_metadata({}) == {}
         print("PASS test_document_metadata_drops_only_source_chunks")
 
+    async def test_document_metadata_strips_source_chunks_keeps_page_range():
+        """LS-f regression: stored Document metadata drops source_chunks and keeps the page range."""
+        meta = {
+            "source": "book.pdf", "chat_id": "c1", "chunk_index": 2, "start_index": 200,
+            "page_start": 4, "page_end": 6, "page": 5, "page_number": 5, "slide": 2,
+            "hash": "abc", "has_formula": True, "is_catalogue_card": False,
+            "source_chunks": [
+                {"text": "x" * 1000, "metadata": {"source": "book.pdf", "page_start": 4, "page_end": 6}},
+            ],
+        }
+        compact = graphrag_handler._document_metadata(meta)
+        assert "source_chunks" not in compact
+        assert compact["page_start"] == 4 and compact["page_end"] == 6
+        assert compact["page"] == 5 and compact["page_number"] == 5 and compact["slide"] == 2
+        assert compact == {k: v for k, v in meta.items() if k != "source_chunks"}
+        assert "source_chunks" in meta, "the caller's dict was mutated"
+        print("PASS test_document_metadata_strips_source_chunks_keeps_page_range")
+
     async def test_add_points_to_tenant_stores_compact_metadata_and_keeps_in_memory_metadata():
         graph = FakeGraph()
         graph.collections.add((AGENT, DECLARATIVE))
