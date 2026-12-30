@@ -11,8 +11,9 @@ What is verified:
   - the combined LLM prompt/text selected by ``_select_extraction_text_points`` + concatenation on a multi-chunk
     fixture (card/binary/blank/image/punctuation chunks, card-flagged prose, start_index vs chunk_index precedence,
     unpositioned points) is pinned;
-  - the cutoff includes the crossing chunk and truncates the combined text at 12000 chars (sum of content lengths,
-    not joined length);
+  - the cutoff includes the crossing chunk; the selector budget is settings-driven
+    (``concept_extraction_batch_chars * concept_extraction_max_batches``, default 12000) and the combined text is
+    the full join of the planned unique points (no hardcoded 12k truncation);
   - ``_store_concept_relations`` produces the pinned final concept graph (entities, types, metadata, RELATED_TO
     edge, provenance) and is idempotent on re-run;
   - LLM timeout/empty/invalid output mapping is unchanged (``not_ready`` / ``error`` / ``done`` + warning);
@@ -496,7 +497,7 @@ if __name__ == "__main__":
         return store
 
     def reference_selection(points, max_chars=12000):
-        """Independent reference of the previous all-at-once selection + cutoff."""
+        """Independent reference of the ordered selection + crossing-chunk cutoff (no text truncation)."""
         selected = []
         for arrival, (pid, content, metadata) in enumerate(points):
             if not content.strip():
@@ -535,8 +536,6 @@ if __name__ == "__main__":
             if total > max_chars:
                 break
         combined = "\n\n".join(texts)
-        if len(combined) > max_chars:
-            combined = combined[:max_chars] + " [truncated]"
         return [item[3] for item in selected[:len(texts)]], combined
 
     def expected_prompt(handler, combined):
@@ -674,7 +673,7 @@ if __name__ == "__main__":
         assert stored and stored[0][1] == PRODUCT, stored
         print("PASS baseline selected text and prompt on multi-chunk fixture")
 
-    async def test_baseline_cutoff_includes_crossing_chunk_and_truncates():
+    async def test_baseline_cutoff_includes_crossing_chunk_without_hardcoded_truncation():
         reset_llm()
         SpyStructuredLLM.behavior = product_behavior
         points = cutoff_points()
@@ -684,17 +683,19 @@ if __name__ == "__main__":
         with patch.object(graphrag_handler, "StructuredLLM", SpyStructuredLLM):
             outcome = await run_phase(handler, source="big.pdf")
 
+        assert handler._extraction_text_budget_chars() == 12000
         expected_ids, expected_combined = reference_selection(points)
         assert len(expected_ids) == 121, len(expected_ids)
         assert expected_ids[-1] == "c120", expected_ids[-1]
-        assert expected_combined.endswith(" [truncated]"), expected_combined[-40:]
-        assert len(expected_combined) == 12000 + len(" [truncated]"), len(expected_combined)
+        assert not expected_combined.endswith(" [truncated]"), expected_combined[-40:]
+        assert len(expected_combined) == 121 * 100 + 120 * 2, len(expected_combined)
         assert outcome["status"] == "done", outcome
+        assert SpyStructuredLLM.calls == 1, SpyStructuredLLM.calls
         prompt = SpyStructuredLLM.prompts[0]
         assert prompt == expected_prompt(handler, expected_combined)
-        # The selection includes the crossing chunk (c120) but the combined text is truncated at 12000 chars.
-        assert "117 xxx" in prompt and "118 xxx" not in prompt
-        print("PASS baseline cutoff includes crossing chunk and truncates")
+        # The selection includes the crossing chunk (c120) and the planner keeps all planned points.
+        assert "120 xxx" in prompt and "121 xxx" not in prompt
+        print("PASS baseline cutoff includes crossing chunk without hardcoded truncation")
 
     async def test_baseline_concept_store_final_graph():
         graph = ConceptGraph()
@@ -803,17 +804,15 @@ if __name__ == "__main__":
         ):
             store = seed_store(points)
             handler = make_handler(store)
+            budget = handler._extraction_text_budget_chars()
+            assert budget == 12000, budget
             selected = await handler.select_source_text_prefix(DECLARATIVE, source)
-            expected_ids, expected_combined = reference_selection(points)
+            expected_ids, expected_combined = reference_selection(points, max_chars=budget)
             assert [p.id for p in selected] == expected_ids, (source, [p.id for p in selected])
             by_id = {pid: content for pid, content, _metadata in points}
             raw_combined = "\n\n".join(by_id[pid] for pid in expected_ids)
             assert "\n\n".join(p.payload["page_content"] for p in selected) == raw_combined
-            truncated = (
-                raw_combined[:12000] + " [truncated]"
-                if len(raw_combined) > 12000 else raw_combined
-            )
-            assert truncated == expected_combined
+            assert raw_combined == expected_combined
             # The previous all-at-once selection + concatenation on the same fixture.
             all_points = [
                 types.SimpleNamespace(
@@ -829,15 +828,12 @@ if __name__ == "__main__":
                 content = p.payload["page_content"]
                 texts.append(content)
                 total += len(content)
-                if total > 12000:
+                if total > budget:
                     break
             previous_raw = "\n\n".join(texts)
-            previous_combined = previous_raw
-            if len(previous_combined) > 12000:
-                previous_combined = previous_combined[:12000] + " [truncated]"
             assert [p.id for p in selected] == [p.id for p in previous[:len(texts)]]
             assert "\n\n".join(p.payload["page_content"] for p in selected) == previous_raw
-            assert previous_combined == expected_combined
+            assert previous_raw == expected_combined
         print("PASS select_source_text_prefix equals previous selection on both fixtures")
 
     async def test_llm_phase_uses_selector_no_get_source_points_no_vectors():
@@ -855,7 +851,7 @@ if __name__ == "__main__":
         original_select = handler.select_source_text_prefix
         select_calls = []
 
-        async def spy_select(collection_name, source, chat_id=None, max_chars=12000):
+        async def spy_select(collection_name, source, chat_id=None, max_chars=None):
             select_calls.append((collection_name, source, chat_id, max_chars))
             return await original_select(collection_name, source, chat_id, max_chars)
 
@@ -865,7 +861,8 @@ if __name__ == "__main__":
 
         expected_ids, expected_combined = reference_selection(points)
         assert outcome["status"] == "done", outcome
-        assert select_calls == [(DECLARATIVE, "a.pdf", None, 12000)], select_calls
+        assert select_calls == [(DECLARATIVE, "a.pdf", None, None)], select_calls
+        assert handler._extraction_text_budget_chars() == 12000
         assert SpyStructuredLLM.calls == 1, SpyStructuredLLM.calls
         assert SpyStructuredLLM.prompts[0] == expected_prompt(handler, expected_combined)
         assert store.page_reads, "no page read recorded"
@@ -1116,7 +1113,7 @@ if __name__ == "__main__":
 
     BASELINE_TESTS = [
         test_baseline_selected_text_and_prompt_on_multi_chunk_fixture,
-        test_baseline_cutoff_includes_crossing_chunk_and_truncates,
+        test_baseline_cutoff_includes_crossing_chunk_without_hardcoded_truncation,
         test_baseline_concept_store_final_graph,
         test_baseline_llm_error_mapping_unchanged,
         test_baseline_all_binary_source_done_with_empty_warning,

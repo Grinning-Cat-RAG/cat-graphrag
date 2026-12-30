@@ -339,11 +339,18 @@ def _install_pydantic_stub():
     def create_model(name, **kwargs):
         return type(name, (BaseModel,), {})
 
+    def model_validator(*args, **kwargs):
+        def decorator(fn):
+            return fn
+
+        return decorator
+
     setattr(pydantic_mod, "Field", Field)
     setattr(pydantic_mod, "ConfigDict", ConfigDict)
     setattr(pydantic_mod, "BaseModel", BaseModel)
     setattr(pydantic_mod, "BeforeValidator", BeforeValidator)
     setattr(pydantic_mod, "create_model", create_model)
+    setattr(pydantic_mod, "model_validator", model_validator)
     sys.modules["pydantic"] = pydantic_mod
 
 
@@ -454,7 +461,7 @@ def _stored_points():
 
 def _run_llm_phase(handler, cat=None):
     """Run the LLM phase body over two stored points of ``file.pdf``."""
-    async def _points(collection_name, source, chat_id=None, max_chars=12000):
+    async def _points(collection_name, source, chat_id=None, max_chars=None):
         return _stored_points()
 
     handler.select_source_text_prefix = _points
@@ -540,7 +547,7 @@ def test_recompute_runs_when_kg_off():
     async def sources(collection_name, limit=None, offset=None):
         return ([("file.pdf", None)] if collection_name == "declarative" and offset is None else []), None
 
-    async def prefix(collection_name, source, chat_id=None, max_chars=12000):
+    async def prefix(collection_name, source, chat_id=None, max_chars=None):
         return [types.SimpleNamespace(
             id="doc1",
             payload={"id": "doc1", "page_content": doc["content"], "metadata": {"source": "file.pdf"}},

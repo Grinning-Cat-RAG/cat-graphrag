@@ -23,7 +23,8 @@ What is verified:
 - new behavior (fails before the implementation):
   - ``recompute_concept_relations`` enumerates the tenant's sources per collection with paged
     ``get_all_tenant_sources(limit=point_batch_size(), offset=...)`` (both DECLARATIVE and EPISODIC), processes one
-    source at a time through ``select_source_text_prefix`` (<= 12k chars) and never loads all tenant documents'
+    source at a time through ``select_source_text_prefix`` (settings-driven budget
+    ``concept_extraction_batch_chars * concept_extraction_max_batches`` chars) and never loads all tenant documents'
     content; every page read has a finite limit;
   - ``refresh_technology_entities`` keyset-pages tenant documents (``d.id > $last_id ORDER BY d.id LIMIT $batch``,
     ``batch=point_batch_size()``), reconciles one page per transaction and runs the orphan cleanup once at the end;
@@ -987,6 +988,19 @@ if __name__ == "__main__":
         assert all(limit == 2 and with_vectors is False for _, limit, _, with_vectors, _ in calls["points"]), calls["points"]
         assert len(extract_calls) == 1
         assert extract_calls[0]["ids"] == ["big-0", "big-1", "big-2", "big-3"], extract_calls[0]["ids"]
+
+        # Settings-driven selector budget: batch_chars * max_batches = 2000 * 2 = 4000
+        # selects only the first two 4000-char chunks (crossing chunk included).
+        custom_handler = make_handler(
+            graph, concept_extraction_batch_chars=2000, concept_extraction_max_batches=2
+        )
+        custom_calls = install_recompute_store(custom_handler, graph)
+        custom_extract = install_extract_spy(custom_handler)
+        with env_batch(point=2):
+            asyncio.run(custom_handler.recompute_concept_relations(types.SimpleNamespace(), gen="gen-1"))
+        assert custom_calls["points"], "select_source_text_prefix must page the points"
+        assert len(custom_extract) == 1
+        assert custom_extract[0]["ids"] == ["big-0", "big-1"], custom_extract[0]["ids"]
 
     def test_recompute_provenance_document_ids_include_all_source_points():
         graph = TenantGraph()

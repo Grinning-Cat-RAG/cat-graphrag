@@ -2031,8 +2031,18 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 await aclose()
         return ids
 
+    def _extraction_text_budget_chars(self) -> int:
+        """Total selector character budget: ``concept_extraction_batch_chars * concept_extraction_max_batches``.
+
+        Settings-driven (no hardcoded 12k): the selector's default ``max_chars`` and the
+        batch planner's nominal total budget both derive from the per-agent GraphRAG settings.
+        """
+        batch_chars = int(self._concept_extraction_batch_chars)
+        max_batches = int(self._concept_extraction_max_batches)
+        return max(1, batch_chars) * max(1, max_batches)
+
     async def _select_text_prefix_from_pages(
-        self, pages_factory, max_chars: int = 12000
+        self, pages_factory, max_chars: Optional[int] = None
     ) -> List[PointStruct]:
         """Two-pass paged selector over an async page factory.
 
@@ -2041,8 +2051,12 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         ordered ids until the accumulated content length exceeds ``max_chars`` (the crossing chunk
         is included, then selection stops); pass 2 collects ``page_content`` + metadata only for
         the selected ids, stopping once all were found. ``pages_factory()`` returns a fresh async
-        iterator of point pages for each pass.
+        iterator of point pages for each pass. ``max_chars=None`` uses the settings-driven budget
+        ``concept_extraction_batch_chars * concept_extraction_max_batches``; an explicit value
+        still overrides it.
         """
+        if max_chars is None:
+            max_chars = self._extraction_text_budget_chars()
         entries: List[Tuple[Tuple[bool, Any], int, Any, int]] = []
         arrival = 0
         async for page in pages_factory():
@@ -2112,7 +2126,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         collection_name: str,
         source: str,
         chat_id: Optional[str] = None,
-        max_chars: int = 12000,
+        max_chars: Optional[int] = None,
     ) -> List[PointStruct]:
         """The ordered prefix of a source's stored points that feeds the LLM concept extraction.
 
@@ -2129,8 +2143,10 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         2. pass 2 pages the source again and collects ``page_content`` + metadata only for the
            selected ids, stopping once all were found.
 
-        Returns lightweight ``PointStruct``s (``vector=[]``, payload ``{id, page_content,
-        metadata}``) in the selected order.
+        ``max_chars=None`` uses the settings-driven budget
+        ``concept_extraction_batch_chars * concept_extraction_max_batches``; an explicit value
+        still overrides it. Returns lightweight ``PointStruct``s (``vector=[]``, payload ``{id,
+        page_content, metadata}``) in the selected order.
         """
         return await self._select_text_prefix_from_pages(
             lambda: self.iter_source_points(collection_name, source, chat_id, with_vectors=False),
@@ -6659,6 +6675,146 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         selected.sort(key=lambda item: (item[0], item[1], item[2]))
         return [item[3] for item in selected]
 
+    def _plan_extraction_batches(
+        self, points: List[Any], source: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Plan deterministic extraction batches over ordered extraction points.
+
+        ``points`` are the ordered usable extraction points (the output of
+        ``_select_extraction_text_points``); blank-content points are ignored. The
+        planner is pure/deterministic and independent of LLM calls so later stages
+        can reuse the same plan.
+
+        Window rule (greedy, matching the selector's crossing-chunk cutoff):
+        accumulate points in order until adding the next point would make the
+        batch's summed content length exceed ``concept_extraction_batch_chars``;
+        include that crossing point in the current batch, then close the batch.
+        A single point larger than the batch budget is therefore its own batch.
+        Batch text is the point contents joined with ``"\\n\\n"`` (never truncated
+        here).
+
+        Overlap rule: when starting a new batch, seed it with trailing points from
+        the previous batch (in their original order) whose combined content length
+        is <= ``concept_extraction_batch_overlap_chars``; stop before the first
+        trailing point that would exceed the overlap budget. A point never appears
+        twice within one batch, and every new batch adds at least one new point
+        (forward progress), even when the overlap seed covers the whole previous
+        batch or already exceeds the batch budget.
+
+        Max-batches rule: stop after ``concept_extraction_max_batches`` batches.
+        If usable points remain, ``truncated`` is True, only the budgeted batches
+        are returned, and a warning with source/point/char counts is logged.
+
+        Returns ``{"batches": [{"batch_index", "text", "point_refs"}], "truncated",
+        "total_points", "planned_points", "total_chars", "planned_chars",
+        "batch_chars", "max_batches", "overlap_chars"}``. Each ``point_refs`` entry
+        preserves ``id``, ``metadata``, ``content_len``, ``start_index``,
+        ``chunk_index``, ``page`` and ``arrival_index`` (index in ``points``).
+        """
+        batch_chars = max(1, int(self._concept_extraction_batch_chars))
+        max_batches = max(1, int(self._concept_extraction_max_batches))
+        overlap_chars = max(0, int(self._concept_extraction_batch_overlap_chars))
+
+        usable: List[Tuple[int, Any, str, Dict[str, Any]]] = []
+        for arrival_index, point in enumerate(points):
+            content, metadata = self._point_content_and_metadata(point)
+            if not content.strip():
+                continue
+            usable.append((arrival_index, point, content, metadata))
+
+        total_points = len(usable)
+        total_chars = sum(len(item[2]) for item in usable)
+        batches: List[Dict[str, Any]] = []
+        planned_indices: set[int] = set()
+        truncated = False
+        next_index = 0
+        previous_indices: List[int] = []
+
+        while next_index < total_points:
+            if len(batches) >= max_batches:
+                truncated = True
+                break
+
+            seed_indices: List[int] = []
+            if previous_indices and overlap_chars > 0:
+                overlap_total = 0
+                for index in reversed(previous_indices):
+                    length = len(usable[index][2])
+                    if overlap_total + length > overlap_chars:
+                        break
+                    seed_indices.append(index)
+                    overlap_total += length
+                seed_indices.reverse()
+
+            batch_indices = list(seed_indices)
+            batch_total = sum(len(usable[index][2]) for index in batch_indices)
+            start_new = next_index
+            while next_index < total_points:
+                length = len(usable[next_index][2])
+                if batch_indices and batch_total + length > batch_chars:
+                    # Crossing point: include it, then close the batch.
+                    batch_indices.append(next_index)
+                    batch_total += length
+                    next_index += 1
+                    break
+                batch_indices.append(next_index)
+                batch_total += length
+                next_index += 1
+                if batch_total > batch_chars:
+                    break
+            if next_index == start_new:
+                # Defensive: always make forward progress with at least one new point.
+                batch_indices.append(next_index)
+                next_index += 1
+
+            point_refs: List[Dict[str, Any]] = []
+            for index in batch_indices:
+                arrival_index, point, content, metadata = usable[index]
+                point_id = getattr(point, "id", None)
+                if point_id is None:
+                    point_id = (getattr(point, "payload", None) or {}).get("id")
+                point_refs.append(
+                    {
+                        "id": point_id,
+                        "metadata": dict(metadata),
+                        "content_len": len(content),
+                        "start_index": metadata.get("start_index"),
+                        "chunk_index": metadata.get("chunk_index"),
+                        "page": metadata.get("page"),
+                        "arrival_index": arrival_index,
+                    }
+                )
+                planned_indices.add(index)
+            batches.append(
+                {
+                    "batch_index": len(batches),
+                    "text": "\n\n".join(usable[index][2] for index in batch_indices),
+                    "point_refs": point_refs,
+                }
+            )
+            previous_indices = batch_indices
+
+        planned_points = len(planned_indices)
+        planned_chars = sum(len(usable[index][2]) for index in planned_indices)
+        if truncated:
+            log.warning(
+                f"[GraphRAG] Extraction batch plan for '{source or 'unknown'}' truncated: "
+                f"{planned_points}/{total_points} point(s), "
+                f"{planned_chars}/{total_chars} char(s) within "
+                f"{max_batches} batch(es) of {batch_chars} char(s)"
+            )
+        return {
+            "batches": batches,
+            "truncated": truncated,
+            "total_points": total_points,
+            "planned_points": planned_points,
+            "total_chars": total_chars,
+            "planned_chars": planned_chars,
+            "batch_chars": batch_chars,
+            "max_batches": max_batches,
+            "overlap_chars": overlap_chars,
+        }
+
     async def _extract_concept_relations(
         self,
         source: str,
@@ -6672,11 +6828,14 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         """Run LLM concept/relation extraction for one source.
 
         ``stored_points`` is the selector output (the ordered prefix of the source's usable
-        text points); ``stored_count`` is the source's real stored point count when the selector
-        returned nothing (all-binary/card source), so the empty-extraction warning keeps the real
-        count. Defaults to ``len(stored_points)``. ``document_ids`` is the full list of the
-        source's stored document ids for provenance (PROVENANCE edges and ``source_documents``
-        metadata); when omitted it falls back to the ids of ``stored_points``.
+        text points); the usable points are planned into deterministic settings-driven batches
+        (``_plan_extraction_batches``) and, for now, the unique planned point texts are joined
+        into the single extraction call. ``stored_count`` is the source's real stored point count
+        when the selector returned nothing (all-binary/card source), so the empty-extraction
+        warning keeps the real count. Defaults to ``len(stored_points)``. ``document_ids`` is the
+        full list of the source's stored document ids for provenance (PROVENANCE edges and
+        ``source_documents`` metadata); when omitted it falls back to the ids of
+        ``stored_points``.
 
         Returns a ``PhaseResult``-compatible dict: ``{"status": "done"}`` with
         the extracted product on success, ``{"status": "not_ready"}`` for a
@@ -6713,23 +6872,30 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 "reason": "no LLM configured for graph concept extraction",
             }
 
-        # Join full section texts (no per-chunk truncation), up to a total limit.
-        # Only TEXT from NON-IMAGE chunks is input: image points ("[Image] …"),
-        # catalogue-card text (a card header), raw PDF bytes and any other
-        # binary-looking content are dropped, and the survivors are ordered by
-        # start_index/chunk_index. Card FLAGS never drop readable prose: a chunk
-        # that merely inherited card metadata is still real text (content wins).
+        # Plan deterministic batches over the ordered usable points (settings-driven
+        # batch chars/max batches/overlap). Only TEXT from NON-IMAGE chunks is input:
+        # image points ("[Image] …"), catalogue-card text (a card header), raw PDF
+        # bytes and any other binary-looking content are dropped, and the survivors
+        # are ordered by start_index/chunk_index. Card FLAGS never drop readable
+        # prose: a chunk that merely inherited card metadata is still real text
+        # (content wins).
+        ordered_points = self._select_extraction_text_points(stored_points)
+        plan = self._plan_extraction_batches(ordered_points, source=source)
+        # The planner logs the truncation warning (source/point/char counts) when capped.
         texts: List[str] = []
-        total_len = 0
-        max_chars = 12000
-        for p in self._select_extraction_text_points(stored_points):
-            content = (p.payload or {}).get("page_content", "")
-            if not content or not content.strip():
-                continue
-            texts.append(content)
-            total_len += len(content)
-            if total_len > max_chars:
-                break
+        seen_points: set[Tuple[Any, Any]] = set()
+        for batch in plan["batches"]:
+            for ref in batch["point_refs"]:
+                point_id = ref.get("id")
+                arrival_index = ref.get("arrival_index")
+                key = ("id", str(point_id)) if point_id is not None else ("arrival", arrival_index)
+                if key in seen_points:
+                    continue
+                seen_points.add(key)
+                content = (ordered_points[arrival_index].payload or {}).get("page_content", "")
+                if not content or not content.strip():
+                    continue
+                texts.append(content)
 
         combined = "\n\n".join(texts)
         if not combined.strip():
@@ -6760,9 +6926,6 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             # extract. A phase over empty input truthfully produced no product.
             self._clear_concept_timeout(provenance)
             return {"status": "done", "processed": 0}
-
-        if len(combined) > max_chars:
-            combined = combined[:max_chars] + " [truncated]"
 
         attempt = self._next_concept_attempt(provenance)
         outcome = await self._llm_extract_relations(
@@ -7648,7 +7811,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         EPISODIC) with the lightweight paged ``get_all_tenant_sources`` listing
         (documents without a source are grouped under ``unknown`` as before,
         documents without a chat under ``None``), processes one source at a
-        time through the two-pass paged ``select_source_text_prefix`` (<= 12k
+        time through the two-pass paged ``select_source_text_prefix`` (settings-
+        driven budget ``concept_extraction_batch_chars * concept_extraction_max_batches``
         chars, no all-tenant content in RAM) and feeds the selected prefix to
         the existing ``_extract_concept_relations`` — the LLM re-runs on the
         concatenated section texts and ``_store_concept_relations`` tags the
