@@ -11,7 +11,7 @@ from typing import Any, List, Iterable, Dict, Tuple, Optional, AsyncContextManag
 from neo4j import AsyncGraphDatabase, AsyncDriver, AsyncSession
 from neo4j.exceptions import Neo4jError
 from langchain_core.documents import Document as LangChainDocument
-from pydantic import Field, ConfigDict, BaseModel, BeforeValidator, create_model
+from pydantic import Field, ConfigDict, BaseModel, BeforeValidator, create_model, model_validator
 
 from cat import BaseVectorDatabaseHandler, Embeddings, VectorDatabaseSettings
 from cat.services.memory.models import (
@@ -144,6 +144,25 @@ _EXTRACTION_BATCH_SIZE = 32
 
 #: Concept/relation items written per Neo4j transaction by ``_store_concept_relations``.
 CONCEPT_WRITE_BATCH_SIZE = 200
+
+#: Version of the batched concept/relation extraction pipeline. Bump when the
+#: pipeline's output semantics change so the concept fingerprint invalidates
+#: extractions produced by older versions.
+CONCEPT_BATCH_PIPELINE_VERSION = "1"
+
+#: Default importance criteria for concepts (interpolated into the batch prompt).
+DEFAULT_CONCEPT_IMPORTANCE_GUIDANCE = (
+    "Importance criteria: prioritize central, reusable, definitional concepts that the material "
+    "explains, builds on, or returns to; rank incidental mentions, examples, and passing references "
+    "lower. Return concepts ordered by descending importance (most important first)."
+)
+
+#: Default importance criteria for relations (interpolated into the batch prompt).
+DEFAULT_RELATION_IMPORTANCE_GUIDANCE = (
+    "Importance criteria: prioritize pedagogical, causal, and structural relations (prerequisites, "
+    "definitions, composition, mechanisms) over incidental co-occurrence or loosely associated "
+    "mentions. Return relations ordered by descending importance (most important first)."
+)
 
 
 def _point_batch_size() -> int:
@@ -510,6 +529,22 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         concept_relations_prompt: str | None = None,
         concept_definitions: str | None = None,
         relation_definitions: str | None = None,
+        concept_extraction_batch_chars: int = 3000,
+        concept_extraction_max_batches: int = 4,
+        concept_extraction_batch_overlap_chars: int = 0,
+        concept_extraction_max_concepts_per_batch: int = 25,
+        concept_relation_max_per_call: int = 50,
+        concept_relation_group_concepts: int = 25,
+        concept_relation_group_overlap: int = 12,
+        concept_relation_max_calls: int = 20,
+        concept_extraction_max_output_tokens: int = 8192,
+        concept_extraction_min_split_chars: int = 500,
+        concept_extraction_max_split_depth: int = 4,
+        concept_relation_text_chars: int = 6000,
+        concept_extraction_known_concepts_max: int = 200,
+        concept_extraction_progress_ttl_seconds: int = 604800,
+        concept_importance_guidance: str = DEFAULT_CONCEPT_IMPORTANCE_GUIDANCE,
+        relation_importance_guidance: str = DEFAULT_RELATION_IMPORTANCE_GUIDANCE,
         enable_knowledge_graph: bool = False,
         enable_student_knowledge_graph: bool = False,
         save_memory_snapshots: bool = False,
@@ -551,6 +586,24 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         # Interpolated into the LLM extraction prompt (todo 4).
         self._raw_concept_definitions = concept_definitions or DEFAULT_CONCEPT_DEFINITIONS
         self._raw_relation_definitions = relation_definitions or DEFAULT_RELATION_DEFINITIONS
+        # Batched concept/relation extraction settings (all material for the
+        # concept fingerprint; consumed by the batch pipeline in later todos).
+        self._concept_extraction_batch_chars = concept_extraction_batch_chars
+        self._concept_extraction_max_batches = concept_extraction_max_batches
+        self._concept_extraction_batch_overlap_chars = concept_extraction_batch_overlap_chars
+        self._concept_extraction_max_concepts_per_batch = concept_extraction_max_concepts_per_batch
+        self._concept_relation_max_per_call = concept_relation_max_per_call
+        self._concept_relation_group_concepts = concept_relation_group_concepts
+        self._concept_relation_group_overlap = concept_relation_group_overlap
+        self._concept_relation_max_calls = concept_relation_max_calls
+        self._concept_extraction_max_output_tokens = concept_extraction_max_output_tokens
+        self._concept_extraction_min_split_chars = concept_extraction_min_split_chars
+        self._concept_extraction_max_split_depth = concept_extraction_max_split_depth
+        self._concept_relation_text_chars = concept_relation_text_chars
+        self._concept_extraction_known_concepts_max = concept_extraction_known_concepts_max
+        self._concept_extraction_progress_ttl_seconds = concept_extraction_progress_ttl_seconds
+        self._concept_importance_guidance = concept_importance_guidance
+        self._relation_importance_guidance = relation_importance_guidance
         self._enable_knowledge_graph = enable_knowledge_graph
         # Visualization-only flag (D2): never gates backend extraction/retrieval.
         self._enable_student_knowledge_graph = enable_student_knowledge_graph
@@ -3305,12 +3358,13 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
     async def concept_phase_settings(self) -> Dict[str, Any]:
         """The material settings of the LLM phase: the canonical material ``_concept_fingerprint`` hashes.
 
-        Holds the parsed concept/relation definitions, the whitespace-stripped prompt, the agent's LLM identity and
-        the concept-relations toggle: every one of them changes the extracted concepts, so the phase tag and reuse key
-        must move with them. Technology patterns and display-only toggles are not material here. Migration impact:
-        existing phase tags, reuse keys and ``concept_gen`` tokens were computed without this material and are
-        intentionally invalidated once; affected sources re-run the phase and concepts are recomputed under the new
-        fingerprint.
+        Holds the parsed concept/relation definitions, the whitespace-stripped prompt, the agent's LLM identity,
+        the concept-relations toggle and every batched-extraction setting (batch/group/cap/split/ranking numbers,
+        importance guidance and the batch pipeline version): every one of them changes the extracted concepts, so
+        the phase tag and reuse key must move with them. Technology patterns and display-only toggles are not
+        material here. Migration impact: existing phase tags, reuse keys and ``concept_gen`` tokens were computed
+        without this material and are intentionally invalidated once; affected sources re-run the phase and
+        concepts are recomputed under the new fingerprint.
         """
         return {
             "concept_definitions": dict(self._concept_definitions),
@@ -3318,6 +3372,23 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             "concept_relations_prompt": (self._concept_relations_prompt or "").strip(),
             "llm_identity": await self._resolve_agent_llm_identity(),
             "concept_relations": bool(self._enable_concept_relations),
+            "concept_extraction_batch_chars": int(self._concept_extraction_batch_chars),
+            "concept_extraction_max_batches": int(self._concept_extraction_max_batches),
+            "concept_extraction_batch_overlap_chars": int(self._concept_extraction_batch_overlap_chars),
+            "concept_extraction_max_concepts_per_batch": int(self._concept_extraction_max_concepts_per_batch),
+            "concept_relation_max_per_call": int(self._concept_relation_max_per_call),
+            "concept_relation_group_concepts": int(self._concept_relation_group_concepts),
+            "concept_relation_group_overlap": int(self._concept_relation_group_overlap),
+            "concept_relation_max_calls": int(self._concept_relation_max_calls),
+            "concept_extraction_max_output_tokens": int(self._concept_extraction_max_output_tokens),
+            "concept_extraction_min_split_chars": int(self._concept_extraction_min_split_chars),
+            "concept_extraction_max_split_depth": int(self._concept_extraction_max_split_depth),
+            "concept_relation_text_chars": int(self._concept_relation_text_chars),
+            "concept_extraction_known_concepts_max": int(self._concept_extraction_known_concepts_max),
+            "concept_extraction_progress_ttl_seconds": int(self._concept_extraction_progress_ttl_seconds),
+            "concept_importance_guidance": self._concept_importance_guidance,
+            "relation_importance_guidance": self._relation_importance_guidance,
+            "batch_pipeline_version": CONCEPT_BATCH_PIPELINE_VERSION,
         }
 
     async def _extract_document_graph(
@@ -7371,10 +7442,10 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         """Stable SHA-256 fingerprint of the effective concept-relations config.
 
         Hashes the same canonical material returned by ``concept_phase_settings``
-        (parsed definitions, whitespace-stripped prompt, agent-level LLM identity
-        and ``enable_concept_relations``) with sorted JSON keys, so cosmetic
-        edits do NOT produce a spurious generation change while every material
-        field does. The resulting token tags every concept node/edge written by
+        (parsed definitions, whitespace-stripped prompt, agent-level LLM identity,
+        ``enable_concept_relations``, the batched-extraction settings and the
+        batch pipeline version) with sorted JSON keys, so cosmetic edits do NOT
+        produce a spurious generation change while every material field does. The resulting token tags every concept node/edge written by
         ``_store_concept_relations`` (the ``concept_gen`` property) and is what
         the save-trigger recompute (todo 12) flips to. Migration impact: the
         material set now includes definitions, prompt and LLM identity alongside
@@ -8295,6 +8366,105 @@ class Neo4jGraphRAGConfig(VectorDatabaseSettings):
             "definitions may mention concept names in their example text."
         ),
     )
+    # Batched concept/relation extraction (all material for the concept fingerprint)
+    concept_extraction_batch_chars: int = Field(
+        default=3000,
+        description="Maximum characters of source text per concept-extraction batch",
+        ge=200,
+        le=100000,
+    )
+    concept_extraction_max_batches: int = Field(
+        default=4,
+        description="Maximum number of concept-extraction batches processed per source",
+        ge=1,
+        le=100,
+    )
+    concept_extraction_batch_overlap_chars: int = Field(
+        default=0,
+        description="Characters of overlap between consecutive concept-extraction batches",
+        ge=0,
+        le=100000,
+    )
+    concept_extraction_max_concepts_per_batch: int = Field(
+        default=25,
+        description="Maximum concepts kept per batch after importance ordering",
+        ge=1,
+        le=500,
+    )
+    concept_relation_max_per_call: int = Field(
+        default=50,
+        description="Maximum relations kept per relation-extraction call after importance ordering",
+        ge=1,
+        le=500,
+    )
+    concept_relation_group_concepts: int = Field(
+        default=25,
+        description="Concepts per relation-extraction group",
+        ge=2,
+        le=500,
+    )
+    concept_relation_group_overlap: int = Field(
+        default=12,
+        description="Overlap between consecutive relation-extraction groups (must be less than concept_relation_group_concepts)",
+        ge=0,
+        le=499,
+    )
+    concept_relation_max_calls: int = Field(
+        default=20,
+        description="Maximum relation-extraction calls per source",
+        ge=1,
+        le=500,
+    )
+    concept_extraction_max_output_tokens: int = Field(
+        default=8192,
+        description="Per-call max_tokens guard for concept/relation extraction",
+        ge=256,
+        le=131072,
+    )
+    concept_extraction_min_split_chars: int = Field(
+        default=500,
+        description="Minimum characters of a batch before recursive length-limit splitting stops",
+        ge=50,
+        le=100000,
+    )
+    concept_extraction_max_split_depth: int = Field(
+        default=4,
+        description="Maximum recursive split depth on provider length-limit errors",
+        ge=0,
+        le=10,
+    )
+    concept_relation_text_chars: int = Field(
+        default=6000,
+        description="Maximum characters of source text attached to a relation-extraction call",
+        ge=200,
+        le=100000,
+    )
+    concept_extraction_known_concepts_max: int = Field(
+        default=200,
+        description="Maximum known concepts passed to subsequent concept-extraction batches",
+        ge=0,
+        le=5000,
+    )
+    concept_extraction_progress_ttl_seconds: int = Field(
+        default=604800,
+        description="TTL of persisted per-batch extraction progress (seconds)",
+        ge=60,
+        le=2592000,
+    )
+    concept_importance_guidance: str = Field(
+        default=DEFAULT_CONCEPT_IMPORTANCE_GUIDANCE,
+        description=(
+            "Importance criteria for concepts, interpolated into the batch prompt; "
+            "must state what makes a concept important and require descending-importance order."
+        ),
+    )
+    relation_importance_guidance: str = Field(
+        default=DEFAULT_RELATION_IMPORTANCE_GUIDANCE,
+        description=(
+            "Importance criteria for relations, interpolated into the relation prompt; "
+            "must state what makes a relation important and require descending-importance order."
+        ),
+    )
     enable_knowledge_graph: bool = Field(
         default=False,
         description=(
@@ -8318,6 +8488,14 @@ class Neo4jGraphRAGConfig(VectorDatabaseSettings):
             "link": "https://neo4j.com/docs/vector-indexes/",
         }
     )
+
+    @model_validator(mode="after")
+    def _validate_relation_group_overlap(self) -> "Neo4jGraphRAGConfig":
+        if self.concept_relation_group_overlap >= self.concept_relation_group_concepts:
+            raise ValueError(
+                "concept_relation_group_overlap must be less than concept_relation_group_concepts"
+            )
+        return self
 
     @classmethod
     def parse_config(cls, config: Dict[str, Any]) -> Dict[str, Any]:

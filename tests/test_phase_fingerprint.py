@@ -94,6 +94,26 @@ if __name__ == "__main__":
             "relation_definitions": {"relation_definitions": "LINKS: connects\nCAUSES: causes"},
             "concept_relations_prompt": {"concept_relations_prompt": "Extract the concepts differently."},
             "concept_relations": {"enable_concept_relations": False},
+            "concept_extraction_batch_chars": {"concept_extraction_batch_chars": 4000},
+            "concept_extraction_max_batches": {"concept_extraction_max_batches": 5},
+            "concept_extraction_batch_overlap_chars": {"concept_extraction_batch_overlap_chars": 100},
+            "concept_extraction_max_concepts_per_batch": {"concept_extraction_max_concepts_per_batch": 30},
+            "concept_relation_max_per_call": {"concept_relation_max_per_call": 60},
+            "concept_relation_group_concepts": {"concept_relation_group_concepts": 30},
+            "concept_relation_group_overlap": {"concept_relation_group_overlap": 10},
+            "concept_relation_max_calls": {"concept_relation_max_calls": 25},
+            "concept_extraction_max_output_tokens": {"concept_extraction_max_output_tokens": 4096},
+            "concept_extraction_min_split_chars": {"concept_extraction_min_split_chars": 600},
+            "concept_extraction_max_split_depth": {"concept_extraction_max_split_depth": 5},
+            "concept_relation_text_chars": {"concept_relation_text_chars": 7000},
+            "concept_extraction_known_concepts_max": {"concept_extraction_known_concepts_max": 250},
+            "concept_extraction_progress_ttl_seconds": {"concept_extraction_progress_ttl_seconds": 3600},
+            "concept_importance_guidance": {
+                "concept_importance_guidance": "Different concept importance guidance."
+            },
+            "relation_importance_guidance": {
+                "relation_importance_guidance": "Different relation importance guidance."
+            },
         }
 
     def test_spacy_phase_settings_sensitive_to_entity_extraction_toggle():
@@ -118,6 +138,7 @@ if __name__ == "__main__":
 
     def test_concept_phase_settings_material_fields_change_settings_and_fingerprint():
         async def _run():
+            handler_mod = _load_handler_module()
             base = _fixed_llm(_handler(), "LLM:model")
             base_settings = await base.concept_phase_settings()
             base_fp = await base._concept_fingerprint()
@@ -127,6 +148,23 @@ if __name__ == "__main__":
                 "concept_relations_prompt": "Extract the concepts.",
                 "llm_identity": "LLM:model",
                 "concept_relations": True,
+                "concept_extraction_batch_chars": 3000,
+                "concept_extraction_max_batches": 4,
+                "concept_extraction_batch_overlap_chars": 0,
+                "concept_extraction_max_concepts_per_batch": 25,
+                "concept_relation_max_per_call": 50,
+                "concept_relation_group_concepts": 25,
+                "concept_relation_group_overlap": 12,
+                "concept_relation_max_calls": 20,
+                "concept_extraction_max_output_tokens": 8192,
+                "concept_extraction_min_split_chars": 500,
+                "concept_extraction_max_split_depth": 4,
+                "concept_relation_text_chars": 6000,
+                "concept_extraction_known_concepts_max": 200,
+                "concept_extraction_progress_ttl_seconds": 604800,
+                "concept_importance_guidance": handler_mod.DEFAULT_CONCEPT_IMPORTANCE_GUIDANCE,
+                "relation_importance_guidance": handler_mod.DEFAULT_RELATION_IMPORTANCE_GUIDANCE,
+                "batch_pipeline_version": handler_mod.CONCEPT_BATCH_PIPELINE_VERSION,
             }
             for field, overrides in _material_variants().items():
                 other = _fixed_llm(_handler(**overrides), "LLM:model")
@@ -179,6 +217,25 @@ if __name__ == "__main__":
             assert await other_defs._concept_fingerprint() != base_fp
             assert await other_rel._concept_fingerprint() != base_fp
             assert await other_prompt._concept_fingerprint() != base_fp
+
+        asyncio.run(_run())
+
+    def test_concept_fingerprint_moves_with_batch_pipeline_version():
+        async def _run():
+            handler_mod = _load_handler_module()
+            base = _fixed_llm(_handler(), "LLM:model")
+            base_settings = await base.concept_phase_settings()
+            base_fp = await base._concept_fingerprint()
+            original = getattr(handler_mod, "CONCEPT_BATCH_PIPELINE_VERSION")
+            try:
+                setattr(handler_mod, "CONCEPT_BATCH_PIPELINE_VERSION", "2")
+                other = _fixed_llm(_handler(), "LLM:model")
+                settings = await other.concept_phase_settings()
+                assert settings["batch_pipeline_version"] == "2"
+                assert settings != base_settings
+                assert await other._concept_fingerprint() != base_fp
+            finally:
+                setattr(handler_mod, "CONCEPT_BATCH_PIPELINE_VERSION", original)
 
         asyncio.run(_run())
 
