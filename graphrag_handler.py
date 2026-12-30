@@ -2292,7 +2292,10 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         return max(1, batch_chars) * max(1, max_batches)
 
     async def _select_text_prefix_from_pages(
-        self, pages_factory, max_chars: Optional[int] = None
+        self,
+        pages_factory,
+        max_chars: Optional[int] = None,
+        source: Optional[str] = None,
     ) -> List[PointStruct]:
         """Two-pass paged selector over an async page factory.
 
@@ -2303,7 +2306,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         the selected ids, stopping once all were found. ``pages_factory()`` returns a fresh async
         iterator of point pages for each pass. ``max_chars=None`` uses the settings-driven budget
         ``concept_extraction_batch_chars * concept_extraction_max_batches``; an explicit value
-        still overrides it.
+        still overrides it. When selection stops at ``max_chars`` while eligible entries remain, a
+        warning reports the source (when available), selected/total points and chars.
         """
         if max_chars is None:
             max_chars = self._extraction_text_budget_chars()
@@ -2326,11 +2330,21 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         entries.sort(key=lambda item: (item[0], item[1]))
         selected: List[Tuple[Any, int]] = []
         total_len = 0
-        for _order_key, arrival_index, point_id, content_len in entries:
+        capped = False
+        for position, (_order_key, arrival_index, point_id, content_len) in enumerate(entries):
             selected.append((point_id, arrival_index))
             total_len += content_len
             if total_len > max_chars:
+                capped = position + 1 < len(entries)
                 break
+
+        if capped:
+            total_chars = sum(item[3] for item in entries)
+            log.warning(
+                f"[GraphRAG] Extraction text selection for '{source or 'unknown'}' "
+                f"capped at {max_chars} char(s): selected {len(selected)}/{len(entries)} "
+                f"point(s), {total_len}/{total_chars} char(s)"
+            )
 
         if not selected:
             return []
@@ -2401,6 +2415,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         return await self._select_text_prefix_from_pages(
             lambda: self.iter_source_points(collection_name, source, chat_id, with_vectors=False),
             max_chars,
+            source=source,
         )
 
     async def _sourceless_chat_ids(self, collection_name: str) -> List[Optional[str]]:
@@ -7456,13 +7471,13 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 if not isinstance(key, str) or not key.startswith(prefix):
                     continue
                 parts = key.rsplit("|", 2)
-                if len(parts) != 3 or parts[1] not in ("stage1", "stage2"):
+                if len(parts) != 3 or parts[1] not in ("stage1", "stage2", "custom"):
                     continue
                 try:
                     index = int(parts[2])
                 except ValueError:
                     continue
-                if parts[1] == "stage1":
+                if parts[1] in ("stage1", "custom"):
                     if index < 0 or index >= max(batch_limit, 1):
                         continue
                 else:
@@ -7494,7 +7509,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             if not isinstance(key, str) or not key.startswith(prefix):
                 continue
             parts = key.rsplit("|", 2)
-            if len(parts) != 3 or parts[1] not in ("stage1", "stage2"):
+            if len(parts) != 3 or parts[1] not in ("stage1", "stage2", "custom"):
                 continue
             if not isinstance(state, dict):
                 continue
@@ -7616,7 +7631,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         split-aware batch runner (``_run_extraction_batch_with_split``) so provider length
         limits split recursively. A custom ``concept_relations_prompt`` runs one-stage per
         planned batch with the custom combined prompt and merges the results with the same
-        normalization (no injected item caps). Both paths merge concepts/relations, drop
+        normalization (no injected item caps); it also persists per-batch progress and uses
+        independent per-batch timeout/attempt state. Both paths merge concepts/relations, drop
         unknown relation endpoints before the store, and call ``_store_concept_relations``
         once. ``stored_count`` is the source's real stored point count when the selector
         returned nothing (all-binary/card source), so the empty-extraction warning keeps the
@@ -7777,33 +7793,131 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             concepts = stage1.get("concepts", [])
             relation_list = stage2.get("relations", [])
         else:
-            concepts = []
-            raw_relations: List[Dict[str, Any]] = []
+            # Custom one-stage per-batch path: same persisted progress and
+            # per-batch timeout/attempt state as the default pipeline, while
+            # keeping the custom prompt free of injected item caps/guidance.
+            progress = await self._load_concept_progress(progress_context)
+            if progress is None:
+                self._clear_concept_batch_source_state(provenance)
+                progress = self._new_concept_progress(progress_context)
+            else:
+                self._restore_concept_batch_state(progress)
+            concepts = [
+                concept
+                for concept in (progress.get("concepts") or [])
+                if isinstance(concept, dict)
+            ]
+            raw_relations = [
+                relation
+                for relation in (progress.get("relations") or [])
+                if isinstance(relation, dict)
+            ]
+            completed = {
+                index
+                for index in (progress.get("completed_batches") or [])
+                if isinstance(index, int) and not isinstance(index, bool)
+            }
+            split_states = progress.setdefault("split_state", {})
+            if not isinstance(split_states, dict):
+                split_states = {}
+                progress["split_state"] = split_states
+
+            async def save_progress() -> None:
+                progress["concepts"] = concepts
+                progress["relations"] = raw_relations
+                self._sync_concept_batch_state(progress, provenance)
+                await self._save_concept_progress(progress_context, progress)
+
             for position, batch in enumerate(plan["batches"]):
                 batch_index = batch.get("batch_index", position)
                 if not isinstance(batch_index, int):
                     batch_index = position
+                if batch_index in completed:
+                    continue
                 point_texts = self._batch_point_texts(batch, ordered_points)
                 if not point_texts:
+                    completed.add(batch_index)
+                    progress["completed_batches"] = sorted(completed)
+                    await save_progress()
                     continue
+                batch_key = self._concept_batch_key(
+                    provenance, "custom", batch_index
+                )
+                batch_attempt = self._next_concept_batch_attempt(
+                    batch_key, attempt
+                )
+                batch_split_state = split_states.get(batch_key)
+                if not isinstance(batch_split_state, dict):
+                    batch_split_state = {}
+                batch_split_state.clear()
+                batch_split_state.update(
+                    {
+                        "stage": "custom",
+                        "index": batch_index,
+                        "depth": 0,
+                        "split": False,
+                        "completed_children": [],
+                        "last_status": None,
+                    }
+                )
+                split_states[batch_key] = batch_split_state
+
+                async def extract_fn(
+                    text: str,
+                    *,
+                    llm: Any,
+                    attempt: int = 1,
+                    source: str | None = None,
+                    _timeout_key: str = batch_key,
+                ) -> Dict[str, Any]:
+                    return await self._llm_extract_relations(
+                        text,
+                        llm=llm,
+                        attempt=attempt,
+                        source=source,
+                        timeout_key=_timeout_key,
+                    )
+
                 outcome = await self._run_extraction_batch_with_split(
                     point_texts,
                     llm=llm,
-                    attempt=attempt,
+                    attempt=batch_attempt,
                     source=provenance,
+                    extract_fn=extract_fn,
+                    split_state=batch_split_state,
+                    on_split_progress=save_progress,
                 )
-                if outcome.get("status") != "done":
-                    if outcome.get("status") == "error":
-                        await self._clear_concept_progress(progress_context)
-                    return self._handle_extraction_failure(
-                        outcome, source, provenance
+                if outcome.get("status") == "done":
+                    self._merge_concepts(
+                        concepts,
+                        outcome.get("concepts", []),
+                        batch_index=batch_index,
                     )
-                self._merge_concepts(
-                    concepts,
-                    outcome.get("concepts", []),
-                    batch_index=batch_index,
+                    raw_relations.extend(outcome.get("relations", []))
+                    completed.add(batch_index)
+                    progress["completed_batches"] = sorted(completed)
+                    self._clear_concept_batch_state(batch_key)
+                    split_states.pop(batch_key, None)
+                    await save_progress()
+                    continue
+                progress["concepts"] = concepts
+                progress["relations"] = raw_relations
+                if outcome.get("status") == "error":
+                    await self._clear_concept_progress(progress_context)
+                    self._clear_concept_batch_source_state(provenance)
+                else:
+                    self._sync_concept_batch_state(progress, provenance)
+                    await self._save_concept_progress(
+                        progress_context, progress
+                    )
+                return self._handle_extraction_failure(
+                    outcome, source, provenance
                 )
-                raw_relations.extend(outcome.get("relations", []))
+            progress["concepts"] = concepts
+            progress["relations"] = raw_relations
+            progress["stage1_done"] = True
+            self._sync_concept_batch_state(progress, provenance)
+            await self._save_concept_progress(progress_context, progress)
             relation_list = []
             self._merge_relations(
                 relation_list, raw_relations, concepts, source=provenance
@@ -8832,13 +8946,16 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         llm=None,
         attempt: int = 1,
         source: str | None = None,
+        timeout_key: str | None = None,
     ) -> Dict[str, Any]:
         """Extract concepts/relations and clear timeout state on terminal outcomes.
 
-        ``source`` keys the per-source timeout escalation; a ``not_ready``
-        (timeout or transient) keeps the multiplier, ``length_limit`` keeps it
-        too (the batch runner splits without touching timeout state), while
-        ``done`` or ``error`` clears it.
+        ``source`` keys the per-source timeout escalation; ``timeout_key``
+        selects the per-batch/group timeout/attempt state instead (the custom
+        one-stage per-batch path). A ``not_ready`` (timeout or transient) keeps
+        the multiplier, ``length_limit`` keeps it too (the batch runner splits
+        without touching timeout state), while ``done`` or ``error`` clears the
+        keyed state (or the source-level state when ``timeout_key`` is None).
         """
         outcome = await self._llm_extract_relations_impl(
             text,
@@ -8846,9 +8963,13 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             llm=llm,
             attempt=attempt,
             source=source,
+            timeout_key=timeout_key,
         )
         if outcome.get("status") in ("done", "error"):
-            self._clear_concept_timeout(source)
+            if timeout_key is not None:
+                self._clear_concept_batch_state(timeout_key)
+            else:
+                self._clear_concept_timeout(source)
         return outcome
 
     async def _llm_extract_concepts_batch(
@@ -9338,6 +9459,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         llm=None,
         attempt: int = 1,
         source: str | None = None,
+        timeout_key: str | None = None,
     ) -> Dict[str, Any]:
         """Extract ``{"concepts","relations"}`` or report a truthful phase state.
 
@@ -9356,13 +9478,15 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
           internal ``length_limit`` (checked before the empty-raw/lenient and
           timeout/transient branches); the batch runner splits and retries, so
           this status never reaches the phase boundary;
-        - wall-clock/client timeout -> after each timeout the per-source call
-          deadline doubles (1x -> 2x -> 4x, capped at 4x) and the outcome is
-          ``not_ready`` so the phase retries within its budget; a timeout at the
-          4x cap is ``error`` naming the timeout used and the attempt count. The
-          await is bounded by ``CAT_INGESTION_LLM_CALL_TIMEOUT_SECONDS`` times
-          the source's multiplier (base default 180 s), so a stalled streaming
-          socket can never keep the phase ``processing``;
+        - wall-clock/client timeout -> after each timeout the call deadline
+          doubles (1x -> 2x -> 4x, capped at 4x) and the outcome is ``not_ready``
+          so the phase retries within its budget; a timeout at the 4x cap is
+          ``error`` naming the timeout used and the attempt count. ``timeout_key``
+          selects the per-batch/group multiplier (custom one-stage batches);
+          ``None`` keeps the per-source multiplier. The await is bounded by
+          ``CAT_INGESTION_LLM_CALL_TIMEOUT_SECONDS`` times the multiplier (base
+          default 180 s), so a stalled streaming socket can never keep the phase
+          ``processing``;
         - a VALID structured result that is empty on non-empty text -> the
           caller turns it into ``done`` + an ``empty-extraction`` warning (the
           content has no concepts/relations; the call succeeded);
@@ -9430,7 +9554,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         # model (todo 2) whitelist-enforces concept/relation types at
         # validation time.
         output_model = self._build_llm_output_model("combined")
-        call_timeout = self._concept_timeout_seconds(source)
+        call_timeout = self._concept_call_timeout_seconds(source, timeout_key)
         try:
             # Wall-clock deadline: streaming responses have no overall
             # deadline, so the await itself must be bounded or a stalled
@@ -9590,8 +9714,10 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                     f"{call_timeout:g}s (attempt {attempt}): "
                     f"{type(e).__name__}: {e}"
                 )
-                if self._escalate_concept_timeout(source):
-                    next_timeout = self._concept_timeout_seconds(source)
+                if self._escalate_concept_call_timeout(source, timeout_key):
+                    next_timeout = self._concept_call_timeout_seconds(
+                        source, timeout_key
+                    )
                     return {
                         "status": "not_ready",
                         "reason": (
@@ -10407,7 +10533,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         ):
             if source == "unknown":
                 payloads = await self._select_text_prefix_from_pages(
-                    lambda c=collection, ch=chat_id: self._iter_sourceless_points(c, ch)
+                    lambda c=collection, ch=chat_id: self._iter_sourceless_points(c, ch),
+                    source=source,
                 )
             else:
                 payloads = await self.select_source_text_prefix(collection, source, chat_id)

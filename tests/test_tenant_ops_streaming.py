@@ -1003,6 +1003,44 @@ if __name__ == "__main__":
         assert len(custom_extract) == 1
         assert custom_extract[0]["ids"] == ["big-0", "big-1"], custom_extract[0]["ids"]
 
+    def test_recompute_sourceless_selector_logs_budget_cap_warning():
+        graph = TenantGraph()
+        for i in range(10):
+            graph.add_doc(
+                f"s{i}", AGENT, DECLARATIVE, f"{i:02d}" + "x" * 98, {"chunk_index": i}
+            )
+        handler = make_handler(
+            graph,
+            concept_extraction_batch_chars=250,
+            concept_extraction_max_batches=2,
+            concept_extraction_batch_overlap_chars=0,
+        )
+        install_recompute_store(handler, graph)
+        install_extract_spy(handler)
+        logged = []
+        real_log = graphrag_handler.log
+
+        class SpyLog:
+            def __getattr__(self, name):
+                def _record(*a, **k):
+                    logged.append((name, " ".join(str(x) for x in a)))
+                return _record
+
+        graphrag_handler.log = SpyLog()
+        try:
+            result = asyncio.run(
+                handler.recompute_concept_relations(types.SimpleNamespace(), gen="g")
+            )
+        finally:
+            graphrag_handler.log = real_log
+        assert result is True
+        assert any(
+            "Extraction text selection for 'unknown' capped at 500 char(s): "
+            "selected 6/10 point(s), 600/1000 char(s)" in msg
+            for name, msg in logged
+            if name == "warning"
+        ), logged
+
     def test_recompute_provenance_document_ids_include_all_source_points():
         graph = TenantGraph()
         graph.add_doc("d1", AGENT, DECLARATIVE, "Alice one", {"source": "a.pdf", "chunk_index": 0})

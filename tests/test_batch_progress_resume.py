@@ -473,6 +473,188 @@ if __name__ == "__main__":
         assert store.data == {}, store.data
         print("PASS mid-batch not_ready retry resumes without repeating completed batches")
 
+    async def test_custom_prompt_mid_batch_resume_skips_completed_batches():
+        reset_fake()
+        store = FakeProgressStore()
+        handler = make_handler(
+            concept_relations_prompt=(
+                "CUSTOM_PROMPT {concept_definitions} {relation_definitions} {text}"
+            ),
+            concept_extraction_batch_chars=30,
+            concept_extraction_max_batches=4,
+            concept_extraction_batch_overlap_chars=0,
+            concept_extraction_max_concepts_per_batch=1,
+            concept_relation_max_per_call=1,
+            concept_extraction_max_output_tokens=1234,
+        )
+        points, batches = make_two_batch_fixture(handler)
+        stored = []
+
+        async def fake_store(tenant_id, relations, **kwargs):
+            stored.append(relations)
+
+        handler._store_concept_relations = fake_store
+        fail_batch_two = {"fail": True}
+
+        def behavior(prompt, llm, output_model):
+            assert output_model.__name__ == "ExtractionResult"
+            if "BATCH_ONE_MARKER" in prompt:
+                return _fake_result(
+                    {
+                        "concepts": [concept("Alpha"), concept("Beta")],
+                        "relations": [
+                            relation("Alpha", "Beta", "LINKS", "alpha-beta")
+                        ],
+                    }
+                )
+            if "BATCH_TWO_MARKER" in prompt:
+                if fail_batch_two["fail"]:
+                    raise handler_mod.StructuredLLMError("connection reset", "")
+                return _fake_result(
+                    {
+                        "concepts": [concept("Beta"), concept("Gamma")],
+                        "relations": [
+                            relation("Beta", "Gamma", "LINKS", "beta-gamma"),
+                            relation("Gamma", "Unknown", "CAUSES", "gamma-unknown"),
+                        ],
+                    }
+                )
+            raise AssertionError("unexpected prompt")
+
+        FakeStructuredLLM.behavior = behavior
+        with patched_crud(store), patch.object(
+            handler_mod, "StructuredLLM", FakeStructuredLLM
+        ):
+            first = await handler._extract_concept_relations(
+                "custom-resume.pdf", points, llm=FakeLLM(), gen="gen-custom"
+            )
+        assert first["status"] == "not_ready", first
+        assert FakeStructuredLLM.calls == 2, FakeStructuredLLM.calls
+        saved = next(iter(store.data.values()))
+        assert saved["completed_batches"] == [0], saved
+        assert [c["text"] for c in saved["concepts"]] == ["Alpha", "Beta"], saved
+        assert [r["text"] for r in saved["relations"]] == ["alpha-beta"], saved
+
+        fail_batch_two["fail"] = False
+        FakeStructuredLLM.calls = 0
+        FakeStructuredLLM.prompts = []
+        FakeStructuredLLM.output_models = []
+        with patched_crud(store), patch.object(
+            handler_mod, "StructuredLLM", FakeStructuredLLM
+        ):
+            second = await handler._extract_concept_relations(
+                "custom-resume.pdf", points, llm=FakeLLM(), gen="gen-custom"
+            )
+        assert second["status"] == "done", second
+        assert len(stored) == 1, stored
+        assert [c["text"] for c in stored[0]["concepts"]] == [
+            "Alpha",
+            "Beta",
+            "Gamma",
+        ], stored[0]
+        assert [r["text"] for r in stored[0]["relations"]] == [
+            "alpha-beta",
+            "beta-gamma",
+        ], stored[0]
+        assert FakeStructuredLLM.calls == 1, FakeStructuredLLM.calls
+        assert "BATCH_ONE_MARKER" not in FakeStructuredLLM.prompts[0]
+        assert "BATCH_TWO_MARKER" in FakeStructuredLLM.prompts[0]
+        assert store.data == {}, store.data
+        print("PASS custom prompt mid-batch resume skips completed batches")
+
+    async def test_custom_prompt_per_batch_timeout_escalation_independent():
+        reset_fake()
+        store = FakeProgressStore()
+        handler = make_handler(
+            concept_relations_prompt=(
+                "CUSTOM_PROMPT {concept_definitions} {relation_definitions} {text}"
+            ),
+            concept_extraction_batch_chars=40,
+            concept_extraction_max_batches=4,
+            concept_extraction_batch_overlap_chars=0,
+            concept_extraction_min_split_chars=2,
+            concept_extraction_max_split_depth=3,
+        )
+        points = [
+            make_point("p0", "BATCH_ONE_MARKER " + "x" * 40, {"chunk_index": 0}),
+            make_point("p1", "BATCH_TWO_MARKER " + "y" * 40, {"chunk_index": 1}),
+        ]
+        batches = make_batches(handler, points)
+        assert len(batches) == 2, batches
+        stored = []
+
+        async def fake_store(tenant_id, relations, **kwargs):
+            stored.append(relations)
+
+        handler._store_concept_relations = fake_store
+        script = {"batch_one_timeouts": 2}
+
+        def behavior(prompt, llm, output_model):
+            if "BATCH_ONE_MARKER" in prompt:
+                if script["batch_one_timeouts"] > 0:
+                    script["batch_one_timeouts"] -= 1
+                    raise TimeoutError("deadline exceeded")
+                return _fake_result(
+                    {"concepts": [concept("Alpha")], "relations": []}
+                )
+            if "BATCH_TWO_MARKER" in prompt:
+                return _fake_result(
+                    {"concepts": [concept("Beta")], "relations": []}
+                )
+            raise AssertionError("unexpected prompt")
+
+        FakeStructuredLLM.behavior = behavior
+        recorded = []
+        real_wait_for = handler_mod.asyncio.wait_for
+
+        async def recording_wait_for(awaitable, timeout):
+            recorded.append(timeout)
+            return await real_wait_for(awaitable, timeout)
+
+        old_timeout = os.environ.get("CAT_INGESTION_LLM_CALL_TIMEOUT_SECONDS")
+        os.environ["CAT_INGESTION_LLM_CALL_TIMEOUT_SECONDS"] = "10"
+        try:
+            with patched_crud(store), patch.object(
+                handler_mod.asyncio, "wait_for", recording_wait_for
+            ), patch.object(handler_mod, "StructuredLLM", FakeStructuredLLM):
+                first = await handler._extract_concept_relations(
+                    "custom-timeout.pdf", points, llm=FakeLLM(), gen="gen-custom"
+                )
+                assert first["status"] == "not_ready", first
+                saved = next(iter(store.data.values()))
+                batch_one_key = handler._concept_batch_key(
+                    "custom-timeout.pdf", "custom", 0
+                )
+                assert saved["timeout_factors"].get(batch_one_key) == 2, saved
+                assert saved["attempts"].get(batch_one_key) == 1, saved
+
+                second = await handler._extract_concept_relations(
+                    "custom-timeout.pdf", points, llm=FakeLLM(), gen="gen-custom"
+                )
+                assert second["status"] == "not_ready", second
+                saved = next(iter(store.data.values()))
+                assert saved["timeout_factors"].get(batch_one_key) == 4, saved
+                assert saved["attempts"].get(batch_one_key) == 2, saved
+
+                third = await handler._extract_concept_relations(
+                    "custom-timeout.pdf", points, llm=FakeLLM(), gen="gen-custom"
+                )
+        finally:
+            if old_timeout is None:
+                os.environ.pop("CAT_INGESTION_LLM_CALL_TIMEOUT_SECONDS", None)
+            else:
+                os.environ["CAT_INGESTION_LLM_CALL_TIMEOUT_SECONDS"] = old_timeout
+        assert third["status"] == "done", third
+        assert len(stored) == 1, stored
+        assert [c["text"] for c in stored[0]["concepts"]] == [
+            "Alpha",
+            "Beta",
+        ], stored[0]
+        assert recorded[:3] == [10.0, 20.0, 40.0], recorded
+        assert recorded[3] == 10.0, recorded
+        assert store.data == {}, store.data
+        print("PASS custom prompt per-batch timeout escalates 1x->2x->4x independently")
+
     async def test_stage2_resume_skips_completed_groups():
         reset_fake()
         store = FakeProgressStore()
@@ -1190,6 +1372,8 @@ if __name__ == "__main__":
         test_progress_payload_versioned_bounded_and_no_raw_text,
         test_ttl_passed_to_store_json,
         test_retry_after_mid_batch_not_ready_resumes_without_repeating,
+        test_custom_prompt_mid_batch_resume_skips_completed_batches,
+        test_custom_prompt_per_batch_timeout_escalation_independent,
         test_stage2_resume_skips_completed_groups,
         test_done_and_terminal_error_clear_progress,
         test_generation_and_fingerprint_mismatch_ignore_or_clear_stale_progress,

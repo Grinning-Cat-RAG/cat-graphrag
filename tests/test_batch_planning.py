@@ -388,6 +388,44 @@ if __name__ == "__main__":
         assert captured["ids"] == ["p0", "p1", "p2", "p3", "p4", "p5"], captured
         print("PASS phase selector uses settings-driven budget")
 
+    async def test_phase_selector_logs_budget_cap_warning():
+        handler = make_handler(
+            concept_extraction_batch_chars=250,
+            concept_extraction_max_batches=2,
+            concept_extraction_batch_overlap_chars=0,
+        )
+        points = [
+            (f"p{i}", f"{i:02d}" + "x" * 98, {"source": "s.pdf", "chunk_index": i})
+            for i in range(10)
+        ]
+        handler.iter_source_points = make_iter_source_points(points)
+
+        async def purge(*args, **kwargs):
+            return 0
+
+        handler.purge_source_graph_artifacts = purge
+
+        async def fake_extract(
+            source, stored_points, stray_cat=None, gen=None, llm=None,
+            stored_count=None, document_ids=None, collection_name=None,
+            chat_id=None,
+        ):
+            return {"status": "done", "processed": 0}
+
+        handler._extract_concept_relations = fake_extract
+        recorder = LogRecorder()
+        with patch.object(graphrag_handler, "log", recorder):
+            outcome = await handler.run_llm_extraction_phase(
+                "s.pdf", DECLARATIVE, None, types.SimpleNamespace(large_language_model=object())
+            )
+        assert outcome == {"status": "done", "processed": 0}, outcome
+        assert any(
+            "Extraction text selection for 's.pdf' capped at 500 char(s): "
+            "selected 6/10 point(s), 600/1000 char(s)" in warning
+            for warning in recorder.warnings
+        ), recorder.warnings
+        print("PASS phase selector logs budget cap warning with source/points/chars")
+
     async def test_extract_concept_relations_uses_planner_and_no_hardcoded_12k():
         # Settings budget > 12k: 5 x 4000-char points must all reach the LLM (no 12k truncation).
         handler = make_handler(
@@ -597,6 +635,7 @@ if __name__ == "__main__":
         test_planner_empty_blank_and_one_chunk,
         test_selector_budget_from_settings_and_explicit_override,
         test_phase_selector_uses_settings_budget,
+        test_phase_selector_logs_budget_cap_warning,
         test_extract_concept_relations_uses_planner_and_no_hardcoded_12k,
         test_extract_concept_relations_overlap_batches_and_global_dedupe,
         test_extract_concept_relations_empty_blank_and_filtered_paths_unchanged,
