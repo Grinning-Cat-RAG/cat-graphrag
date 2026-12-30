@@ -570,7 +570,7 @@ def test_recompute_runs_when_kg_off():
     ) as extract:
         result = asyncio.run(handler.recompute_concept_relations(stray_cat=object()))
 
-    assert result is None
+    assert result is True
     extract.assert_awaited_once()
 
 
@@ -587,7 +587,7 @@ def test_recompute_returns_early_when_cr_off():
         ) as extract:
             result = asyncio.run(handler.recompute_concept_relations(stray_cat=object()))
 
-        assert result is None
+        assert result is True
         extract.assert_not_awaited()
 
 

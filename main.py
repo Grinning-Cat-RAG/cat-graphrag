@@ -398,7 +398,10 @@ async def _concept_recompute_passes(
     (gen-guard inside ``_flip_concept_gen``) aborts and this loop re-derives
     from the marker read and the newest pending generation. A flip that commits
     is followed by the deferred GC of stale old-generation concept nodes.
-    Exceptions propagate (the job forgets the work: a later check retries).
+    A recompute that reports a non-done source outcome returns ``False``
+    without flipping the generation, so the job forgets the work and a later
+    check retries it. Exceptions propagate (the job forgets the work: a later
+    check retries).
     """
     attempts = 0
     while attempts < 4:
@@ -412,7 +415,12 @@ async def _concept_recompute_passes(
             await _drop_pending(tenant, pending)
             return True
 
-        await handler.recompute_concept_relations(cat, gen=pending)
+        if not await handler.recompute_concept_relations(cat, gen=pending):
+            log.error(
+                f"[GraphRAG] Concept recompute for {tenant} did not complete "
+                "every source; generation not flipped"
+            )
+            return False
         flipped = await handler._flip_concept_gen(tenant, active, pending)
         if flipped:
             await handler._gc_stale_concept_nodes(tenant)

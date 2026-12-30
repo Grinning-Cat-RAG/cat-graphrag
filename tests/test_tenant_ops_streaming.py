@@ -825,7 +825,8 @@ if __name__ == "__main__":
         handler = make_handler(graph)
         install_recompute_store(handler, graph)
         calls = install_extract_spy(handler)
-        asyncio.run(handler.recompute_concept_relations(types.SimpleNamespace(), gen="gen-1"))
+        result = asyncio.run(handler.recompute_concept_relations(types.SimpleNamespace(), gen="gen-1"))
+        assert result is True
         assert [(c["source"], c["ids"], c["chat_ids"]) for c in calls] == [
             ("a.pdf", ["d1", "d2", "d3"], [None]),
             ("a.pdf", ["d4", "d5"], ["c1"]),
@@ -1302,7 +1303,7 @@ if __name__ == "__main__":
         seed_recompute_fixture(graph)
         handler = make_handler(graph)
         install_recompute_store(handler, graph)
-        install_extract_spy(handler, outcome={"status": "error", "reason": "llm refused"})
+        calls = install_extract_spy(handler, outcome={"status": "error", "reason": "llm refused"})
         logged = []
         real_log = graphrag_handler.log
 
@@ -1314,9 +1315,11 @@ if __name__ == "__main__":
 
         graphrag_handler.log = SpyLog()
         try:
-            asyncio.run(handler.recompute_concept_relations(types.SimpleNamespace(), gen="g"))
+            result = asyncio.run(handler.recompute_concept_relations(types.SimpleNamespace(), gen="g"))
         finally:
             graphrag_handler.log = real_log
+        assert result is False
+        assert len(calls) == 5, calls  # every source still processed after a non-done outcome
         assert any("Concept recompute for 'a.pdf' did not complete" in msg for _, msg in logged), logged
 
         async def boom(*a, **k):

@@ -49,6 +49,7 @@ if __name__ == "__main__":
             self.recomputes = []
             self.stale = False
             self.outcome = None  # None: done; an exception to raise from the LLM pass
+            self.recompute_result = True  # False: a non-done source outcome (no flip)
             self.hold = None  # an Event the LLM pass waits for (a long recompute)
             self.gone = False  # the agent was deleted before the job loaded it
             self.cat = self.load()  # the agent of the request that runs the check
@@ -70,6 +71,7 @@ if __name__ == "__main__":
                     await pod.hold.wait()
                 if pod.outcome is not None:
                     raise pod.outcome
+                return pod.recompute_result
 
             handler.has_stale_visible_concepts = has_stale_visible_concepts
             handler.recompute_concept_relations = recompute_concept_relations
@@ -204,6 +206,25 @@ if __name__ == "__main__":
             await main_mod._ensure_concept_generation(pod.cat)
             await settle()
             assert pod.store.concept_marker == "fp-2", (outcome, pod.recomputes)
+
+    async def test_a_failed_recompute_does_not_flip_and_is_retried():
+        new_process()
+        pod = new_pod()
+        pod.store.concept_marker, pod.store.concept_fingerprint = "fp-1", "fp-2"
+        pod.stale = True
+        pod.recompute_result = False
+        await main_mod._ensure_concept_generation(pod.cat)
+        await settle()
+        assert pod.recomputes == ["fp-2"], pod.recomputes
+        assert pod.store.concept_marker == "fp-1", pod.store.concept_marker
+        assert pod.store.concept_gcs == 0, pod.store.concept_gcs
+
+        pod.recompute_result = True
+        await main_mod._ensure_concept_generation(pod.cat)
+        await settle()
+        assert pod.recomputes == ["fp-2", "fp-2"], pod.recomputes
+        assert pod.store.concept_marker == "fp-2", pod.store.concept_marker
+        assert pod.store.concept_gcs == 1, pod.store.concept_gcs
 
     async def test_a_settings_save_runs_on_an_agent_of_its_own():
         new_process()

@@ -10350,7 +10350,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         stray_cat,
         source_group: str | None = None,
         gen: str | None = None,
-    ) -> None:
+    ) -> bool:
         """Re-walk the tenant's stored Documents and re-extract concept
         relations from every source, tagging the writes with ``gen``.
 
@@ -10361,15 +10361,22 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         time through the two-pass paged ``select_source_text_prefix`` (settings-
         driven budget ``concept_extraction_batch_chars * concept_extraction_max_batches``
         chars, no all-tenant content in RAM) and feeds the selected prefix to
-        the existing ``_extract_concept_relations`` — the LLM re-runs on the
-        concatenated section texts and ``_store_concept_relations`` tags the
+        the batched ``_extract_concept_relations`` pipeline — the LLM re-runs
+        on the planned batches and ``_store_concept_relations`` tags the
         resulting nodes/edges with ``gen``. After this completes,
         ``_flip_concept_gen`` deactivates every OTHER generation. No re-ingest,
         no re-embed, no full wipe; every query is tenant-scoped and the walk is
         serialized by the write semaphore.
+
+        Returns ``True`` when concept-relations extraction is disabled or every
+        source completed with status ``done``; returns ``False`` when any
+        source returned a non-done outcome (the error is logged and the
+        remaining sources are still processed). The caller must not flip the
+        concept generation on ``False``: the existing job retry/forget path
+        retries the recompute later.
         """
         if not self._enable_concept_relations:
-            return
+            return True
         if gen is None:
             gen = await self._concept_fingerprint()
 
@@ -10394,6 +10401,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 for chat_id in await self._sourceless_chat_ids(collection):
                     groups.setdefault(("unknown", chat_id, collection), None)
 
+        all_done = True
         for source, chat_id, collection in sorted(
             groups, key=lambda k: (k[0], k[1] or "", k[2])
         ):
@@ -10443,11 +10451,13 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 document_ids=document_ids, collection_name=collection, chat_id=chat_id,
             )
             if isinstance(outcome, dict) and outcome.get("status") != "done":
+                all_done = False
                 log.error(
                     f"[GraphRAG] Concept recompute for '{source}' did not "
                     f"complete: status={outcome.get('status')} "
                     f"reason={outcome.get('reason')}"
                 )
+        return all_done
 
     def _build_llm_output_model(self, kind: str = "combined") -> type[BaseModel]:
         """Dynamically build the Pydantic output model for structured LLM
