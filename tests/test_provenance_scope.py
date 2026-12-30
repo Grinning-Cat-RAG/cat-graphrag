@@ -71,6 +71,9 @@ if __name__ == "__main__":
         h._llm_extract_relations = llm_extract
         h._store_concept_relations = store
         h._concept_fingerprint = fingerprint
+        # Custom prompt mode keeps the one-stage per-batch path that calls
+        # ``_llm_extract_relations`` (the default path is two-stage).
+        h._concept_relations_prompt = "Custom prompt {text}"
         points = [types.SimpleNamespace(
             id="d2", payload={"page_content": "Alice met Bob", "metadata": {"source": "a.pdf", "chat_id": "c1"}},
         )]

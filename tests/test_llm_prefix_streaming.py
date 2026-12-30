@@ -538,15 +538,6 @@ if __name__ == "__main__":
         combined = "\n\n".join(texts)
         return [item[3] for item in selected[:len(texts)]], combined
 
-    def expected_prompt(handler, combined):
-        template = handler._concept_relations_prompt or graphrag_handler.CONCEPT_RELATIONS_EXTRACTION_TEMPLATE
-        full_prompt = template.replace(
-            "{concept_definitions}", handler._raw_concept_definitions
-        ).replace("{relation_definitions}", handler._raw_relation_definitions)
-        if "{text}" in full_prompt:
-            return full_prompt.replace("{text}", combined)
-        return f"{full_prompt}\n{combined}"
-
     PRODUCT = {
         "concepts": [
             {"type": "CONCEPT", "text": "Algebra"},
@@ -664,13 +655,24 @@ if __name__ == "__main__":
             "z-digits", "j-p20", "m-ci", "h-p30", "o-u1", "p-u2",
         ], expected_ids
         assert outcome["status"] == "done", outcome
-        assert SpyStructuredLLM.calls == 1, SpyStructuredLLM.calls
-        prompt = SpyStructuredLLM.prompts[0]
-        assert prompt == expected_prompt(handler, expected_combined), "prompt differs from the reference"
-        assert prompt.endswith(expected_combined), "combined text is not the prompt tail"
+        # Default two-stage path: one concepts-only Stage 1 call and one
+        # relations-only Stage 2 call.
+        assert SpyStructuredLLM.calls == 2, SpyStructuredLLM.calls
+        stage1_prompt, stage2_prompt = SpyStructuredLLM.prompts
+        assert stage1_prompt.endswith(expected_combined), "combined text is not the Stage 1 prompt tail"
+        assert expected_combined in stage2_prompt, "combined text is not in the Stage 2 snippets"
         for dropped in ("CARD BODY", "%PDF", "binary bytes", "scan.pdf", "--- ...", "REPLACEMENT flood"):
-            assert dropped not in prompt, f"dropped content leaked into the prompt: {dropped!r}"
-        assert stored and stored[0][1] == PRODUCT, stored
+            assert dropped not in stage1_prompt, f"dropped content leaked into the Stage 1 prompt: {dropped!r}"
+            assert dropped not in stage2_prompt, f"dropped content leaked into the Stage 2 prompt: {dropped!r}"
+        assert stored, stored
+        stored_product = stored[0][1]
+        assert [c["text"] for c in stored_product["concepts"]] == ["Algebra", "Calculus"], stored_product
+        assert [c["type"] for c in stored_product["concepts"]] == ["CONCEPT", "CONCEPT"], stored_product
+        assert len(stored_product["relations"]) == 1, stored_product
+        relation = stored_product["relations"][0]
+        assert relation["type"] == "PREREQUISITE_FOR", relation
+        assert relation["origin"] == "Algebra" and relation["destination"] == "Calculus", relation
+        assert relation["text"] == "Algebra is a prerequisite for Calculus", relation
         print("PASS baseline selected text and prompt on multi-chunk fixture")
 
     async def test_baseline_cutoff_includes_crossing_chunk_without_hardcoded_truncation():
@@ -690,11 +692,22 @@ if __name__ == "__main__":
         assert not expected_combined.endswith(" [truncated]"), expected_combined[-40:]
         assert len(expected_combined) == 121 * 100 + 120 * 2, len(expected_combined)
         assert outcome["status"] == "done", outcome
-        assert SpyStructuredLLM.calls == 1, SpyStructuredLLM.calls
-        prompt = SpyStructuredLLM.prompts[0]
-        assert prompt == expected_prompt(handler, expected_combined)
+        # Default two-stage path: the planner splits the 121 selected points
+        # into 4 batches (default 3000-char batches, max 4), then Stage 2 runs
+        # one relation group over the 2 concepts the fake returns.
+        assert SpyStructuredLLM.calls == 5, SpyStructuredLLM.calls
+        stage1_prompts = SpyStructuredLLM.prompts[:4]
+        stage2_prompt = SpyStructuredLLM.prompts[4]
+        stage1_texts = []
+        for prompt in stage1_prompts:
+            marker = "Text:\n"
+            assert marker in prompt, prompt[-200:]
+            stage1_texts.append(prompt.split(marker, 1)[1])
+        joined_stage1 = "\n\n".join(stage1_texts)
+        assert joined_stage1 == expected_combined
         # The selection includes the crossing chunk (c120) and the planner keeps all planned points.
-        assert "120 xxx" in prompt and "121 xxx" not in prompt
+        assert "120 xxx" in joined_stage1 and "121 xxx" not in joined_stage1
+        assert "Algebra (CONCEPT)" in stage2_prompt and "Calculus (CONCEPT)" in stage2_prompt
         print("PASS baseline cutoff includes crossing chunk without hardcoded truncation")
 
     async def test_baseline_concept_store_final_graph():
@@ -863,8 +876,12 @@ if __name__ == "__main__":
         assert outcome["status"] == "done", outcome
         assert select_calls == [(DECLARATIVE, "a.pdf", None, None)], select_calls
         assert handler._extraction_text_budget_chars() == 12000
-        assert SpyStructuredLLM.calls == 1, SpyStructuredLLM.calls
-        assert SpyStructuredLLM.prompts[0] == expected_prompt(handler, expected_combined)
+        # Default two-stage path: one concepts-only Stage 1 call and one
+        # relations-only Stage 2 call.
+        assert SpyStructuredLLM.calls == 2, SpyStructuredLLM.calls
+        stage1_prompt, stage2_prompt = SpyStructuredLLM.prompts
+        assert stage1_prompt.endswith(expected_combined)
+        assert expected_combined in stage2_prompt
         assert store.page_reads, "no page read recorded"
         assert all(limit is not None for limit, _o, _v, _m in store.page_reads), store.page_reads
         assert all(with_vectors is False for _l, _o, with_vectors, _m in store.page_reads), store.page_reads
@@ -1174,7 +1191,14 @@ if __name__ == "__main__":
             print("MANUAL QA scenario B (LLM phase prompt)")
             print(f"  result={outcome}")
             print(f"  llm_calls={SpyStructuredLLM.calls}")
-            print(f"  prompt_equal_reference={SpyStructuredLLM.prompts[0] == expected_prompt(handler2, expected_combined)}")
+            print(
+                "  stage1_prompt_ends_with_reference="
+                f"{SpyStructuredLLM.prompts[0].endswith(expected_combined)}"
+            )
+            print(
+                "  stage2_prompt_contains_reference="
+                f"{expected_combined in SpyStructuredLLM.prompts[1]}"
+            )
             print(f"  page_read_limits={[(limit, o, v) for limit, o, v, _m in store2.page_reads]}")
 
             graph = ConceptGraph()

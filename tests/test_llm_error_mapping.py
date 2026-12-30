@@ -748,6 +748,7 @@ if __name__ == "__main__":
         sequence = [
             TimeoutError("deadline exceeded"),
             _Result(product, json.dumps(product)),
+            _Result(product, json.dumps(product)),
             TimeoutError("deadline exceeded"),
         ]
 
@@ -848,7 +849,10 @@ if __name__ == "__main__":
         binary bytes never reach the LLM and the result is a real product."""
         _reset_fake()
         product = {
-            "concepts": [{"type": "CONCEPT", "text": "Algebra"}],
+            "concepts": [
+                {"type": "CONCEPT", "text": "Algebra"},
+                {"type": "CONCEPT", "text": "Mathematics"},
+            ],
             "relations": [
                 {
                     "type": "IS_A",
@@ -896,7 +900,8 @@ if __name__ == "__main__":
         assert "catalogue-card bytes" not in prompt, prompt
         handler._store_concept_relations.assert_awaited_once()
         stored = handler._store_concept_relations.await_args.args[1]
-        assert len(stored["concepts"]) == 1, stored
+        assert len(stored["concepts"]) == 2, stored
+        assert len(stored["relations"]) == 1, stored
         print("PASS (q) binary card segments never reach the extractor")
 
     async def test_r_only_binary_points_is_done_with_empty_warning():

@@ -7061,23 +7061,32 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
 
         ``stored_points`` is the selector output (the ordered prefix of the source's usable
         text points); the usable points are planned into deterministic settings-driven batches
-        (``_plan_extraction_batches``) and the unique planned point texts are sent through the
-        split-aware batch runner (``_run_extraction_batch_with_split``), which recursively
-        splits on provider length limits. ``stored_count`` is the source's real stored point count
-        when the selector returned nothing (all-binary/card source), so the empty-extraction
-        warning keeps the real count. Defaults to ``len(stored_points)``. ``document_ids`` is the
-        full list of the source's stored document ids for provenance (PROVENANCE edges and
+        (``_plan_extraction_batches``). The default prompt mode runs the two-stage pipeline:
+        Stage 1 extracts concepts per batch with known-concept feedback
+        (``_extract_concepts_in_batches``) and Stage 2 extracts relations over sliding groups
+        of all global deduplicated concepts (``_extract_relations_in_groups``), reusing the
+        split-aware batch runner (``_run_extraction_batch_with_split``) so provider length
+        limits split recursively. A custom ``concept_relations_prompt`` runs one-stage per
+        planned batch with the custom combined prompt and merges the results with the same
+        normalization (no injected item caps). Both paths merge concepts/relations, drop
+        unknown relation endpoints before the store, and call ``_store_concept_relations``
+        once. ``stored_count`` is the source's real stored point count when the selector
+        returned nothing (all-binary/card source), so the empty-extraction warning keeps the
+        real count. Defaults to ``len(stored_points)``. ``document_ids`` is the full list of
+        the source's stored document ids for provenance (PROVENANCE edges and
         ``source_documents`` metadata); when omitted it falls back to the ids of
         ``stored_points``.
 
         Returns a ``PhaseResult``-compatible dict: ``{"status": "done"}`` with
         the extracted product on success, ``{"status": "not_ready"}`` for a
         transient LLM failure (retried inside the phase's budget) and
-        ``{"status": "error", "reason": ...}`` for a permanent one. A VALID
-        LLM call that returns an empty product on non-empty text is ``done``
-        with an ``empty-extraction`` warning (the phase ran, the content has
-        no concepts/relations) and ``processed=0``; a phase that produced
-        nothing because the LLM could NOT run stays ``not_ready`` / ``error``.
+        ``{"status": "error", "reason": ...}`` for a permanent one (including a
+        store failure, which returns a truthful error so a retry calls the
+        store again). A VALID LLM call that returns an empty product on
+        non-empty text is ``done`` with an ``empty-extraction`` warning (the
+        phase ran, the content has no concepts/relations) and ``processed=0``;
+        a phase that produced nothing because the LLM could NOT run stays
+        ``not_ready`` / ``error``.
         """
         count = stored_count if stored_count is not None else len(stored_points)
         # the points are ONE source's (scoped by its chat): its provenance key, also for the retry counter
@@ -7161,23 +7170,66 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             return {"status": "done", "processed": 0}
 
         attempt = self._next_concept_attempt(provenance)
-        outcome = await self._run_extraction_batch_with_split(
-            texts, llm=llm, attempt=attempt, source=provenance
-        )
-        status = outcome.get("status")
-        if status != "done":
-            log.warning(
-                f"[GraphRAG] Concept relation extraction for '{source}' did not "
-                f"complete: status={status} reason={outcome.get('reason')}"
+        prompt_mode = _concept_relations_prompt_mode(self._concept_relations_prompt)
+        if prompt_mode == "default":
+            stage1 = await self._extract_concepts_in_batches(
+                plan["batches"],
+                ordered_points,
+                llm=llm,
+                attempt=attempt,
+                source=provenance,
             )
-            if status == "error":
-                self._clear_concept_attempt(provenance)
-                self._clear_concept_timeout(provenance)
-            return outcome
+            if stage1.get("status") != "done":
+                return self._handle_extraction_failure(
+                    stage1, source, provenance
+                )
+            stage2 = await self._extract_relations_in_groups(
+                stage1.get("concepts", []),
+                plan["batches"],
+                llm=llm,
+                attempt=attempt,
+                source=provenance,
+            )
+            if stage2.get("status") != "done":
+                return self._handle_extraction_failure(
+                    stage2, source, provenance
+                )
+            concepts = stage1.get("concepts", [])
+            relation_list = stage2.get("relations", [])
+        else:
+            concepts = []
+            raw_relations: List[Dict[str, Any]] = []
+            for position, batch in enumerate(plan["batches"]):
+                batch_index = batch.get("batch_index", position)
+                if not isinstance(batch_index, int):
+                    batch_index = position
+                point_texts = self._batch_point_texts(batch, ordered_points)
+                if not point_texts:
+                    continue
+                outcome = await self._run_extraction_batch_with_split(
+                    point_texts,
+                    llm=llm,
+                    attempt=attempt,
+                    source=provenance,
+                )
+                if outcome.get("status") != "done":
+                    return self._handle_extraction_failure(
+                        outcome, source, provenance
+                    )
+                self._merge_concepts(
+                    concepts,
+                    outcome.get("concepts", []),
+                    batch_index=batch_index,
+                )
+                raw_relations.extend(outcome.get("relations", []))
+            relation_list = []
+            self._merge_relations(
+                relation_list, raw_relations, concepts, source=provenance
+            )
 
         relations = {
-            "concepts": outcome.get("concepts", []),
-            "relations": outcome.get("relations", []),
+            "concepts": concepts,
+            "relations": relation_list,
         }
 
         # A VALID LLM call that returned empty concepts AND relations on
@@ -7220,13 +7272,29 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         # The store tags every node/edge with the config generation: the
         # recompute path (todo 12) passes its target gen explicitly, while the
         # ingestion path (todo 9) falls back to the current config fingerprint.
-        await self._store_concept_relations(
-            tenant_id,
-            relations,
-            source=provenance,
-            document_ids=document_ids,
-            concept_gen=gen or await self._concept_fingerprint(),
-        )
+        concept_gen = gen or await self._concept_fingerprint()
+        try:
+            await self._store_concept_relations(
+                tenant_id,
+                relations,
+                source=provenance,
+                document_ids=document_ids,
+                concept_gen=concept_gen,
+            )
+        except Exception as e:  # noqa: BLE001 - truthful error outcome
+            log.error(
+                f"[GraphRAG] Failed to store concept relations for '{source}': "
+                f"{type(e).__name__}: {e}"
+            )
+            self._clear_concept_attempt(provenance)
+            self._clear_concept_timeout(provenance)
+            return {
+                "status": "error",
+                "reason": (
+                    f"failed to store concept relations: "
+                    f"{type(e).__name__}: {e}"
+                ),
+            }
         self._clear_concept_attempt(provenance)
         self._clear_concept_timeout(provenance)
         log.info(
@@ -7415,6 +7483,354 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             "processed": len(merged),
         }
 
+    def _plan_relation_groups(
+        self,
+        concepts: List[Dict[str, Any]],
+        *,
+        source: str | None = None,
+    ) -> Dict[str, Any]:
+        """Plan deterministic sliding relation-extraction groups over global concepts.
+
+        ``concepts`` are the global deduplicated concepts in importance order
+        (Stage 1 output). Groups are sliding windows of
+        ``concept_relation_group_concepts`` with
+        ``concept_relation_group_overlap`` (step = group size - overlap), so
+        every concept is covered when the required groups fit within
+        ``concept_relation_max_calls``. A trailing group that would be fully
+        contained in the previous one is not emitted.
+
+        When the required groups exceed ``concept_relation_max_calls``, only the
+        first (top-importance) groups are selected, a warning reports the
+        selected/total group counts and the number of uncovered concepts, and
+        the returned metadata records the truncation. The planner is pure and
+        deterministic: the same concepts and settings always produce the same
+        groups.
+        """
+        group_size = max(1, int(self._concept_relation_group_concepts))
+        overlap = max(0, int(self._concept_relation_group_overlap))
+        step = max(1, group_size - overlap)
+        max_calls = max(1, int(self._concept_relation_max_calls))
+        total_concepts = len(concepts)
+
+        groups: List[Dict[str, Any]] = []
+        start = 0
+        while start < total_concepts:
+            end = min(start + group_size, total_concepts)
+            groups.append(
+                {
+                    "group_index": len(groups),
+                    "start_index": start,
+                    "end_index": end,
+                    "concepts": concepts[start:end],
+                }
+            )
+            if end >= total_concepts:
+                break
+            start += step
+
+        total_groups = len(groups)
+        selected = groups[:max_calls]
+        truncated = total_groups > max_calls
+        covered_indices: set[int] = set()
+        for group in selected:
+            covered_indices.update(range(group["start_index"], group["end_index"]))
+        uncovered = total_concepts - len(covered_indices)
+        if truncated:
+            log.warning(
+                f"[GraphRAG] Relation group plan for '{source or 'unknown'}' "
+                f"truncated: {len(selected)}/{total_groups} group(s) selected, "
+                f"{uncovered} concept(s) uncovered "
+                f"(max_calls={max_calls}, group_concepts={group_size}, "
+                f"overlap={overlap})"
+            )
+        return {
+            "groups": selected,
+            "total_groups": total_groups,
+            "selected_groups": len(selected),
+            "uncovered_concepts": uncovered,
+            "truncated": truncated,
+            "total_concepts": total_concepts,
+            "group_concepts": group_size,
+            "overlap": overlap,
+            "max_calls": max_calls,
+        }
+
+    def _format_group_concepts(self, concepts: List[Dict[str, Any]]) -> str:
+        """Compact ``name (TYPE)`` group-concept list in importance order.
+
+        Every concept in the group is rendered (the group size is already
+        bounded by ``concept_relation_group_concepts``); returns ``(none)``
+        when the group has no usable concept text.
+        """
+        lines: List[str] = []
+        for concept in concepts:
+            text = str(concept.get("text") or "").strip()
+            if not text:
+                continue
+            ctype, _ = self._resolve_concept_entity_type(concept.get("type"))
+            lines.append(f"{text} ({ctype})")
+        return "\n".join(lines) if lines else "(none)"
+
+    def _select_relation_text_snippets(
+        self,
+        batches: List[Dict[str, Any]],
+        group_concepts: List[Dict[str, Any]],
+    ) -> List[str]:
+        """Select bounded, relevant batch text snippets for one relation group.
+
+        Batches whose text mentions any group concept (case-insensitive, also
+        matching the normalized concept name without a leading article) come
+        first in batch order; the remaining batches fill in batch order. The
+        selected snippets are capped so their joined length (``"\\n\\n"``
+        separators included) never exceeds ``concept_relation_text_chars``; a
+        snippet that crosses the cap is truncated to the remaining budget and
+        selection stops. The returned list is suitable for
+        ``_run_extraction_batch_with_split`` (which joins it with ``"\\n\\n"``
+        and can split it on provider length limits).
+        """
+        cap = max(0, int(self._concept_relation_text_chars))
+        if cap <= 0:
+            return []
+        needles: List[str] = []
+        for concept in group_concepts:
+            text = str(concept.get("text") or "").strip()
+            if not text:
+                continue
+            for needle in (text.casefold(), _normalize_entity_name(text)):
+                if needle and needle not in needles:
+                    needles.append(needle)
+        relevant: List[str] = []
+        other: List[str] = []
+        for batch in batches:
+            text = batch.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            lowered = text.casefold()
+            if any(needle in lowered for needle in needles):
+                relevant.append(text)
+            else:
+                other.append(text)
+        selected: List[str] = []
+        used = 0
+        for snippet in relevant + other:
+            if used >= cap:
+                break
+            separator = 2 if selected else 0
+            remaining = cap - used - separator
+            if remaining <= 0:
+                break
+            if len(snippet) <= remaining:
+                selected.append(snippet)
+                used += separator + len(snippet)
+            else:
+                piece = snippet[:remaining]
+                if piece.strip():
+                    selected.append(piece)
+                    used += separator + len(piece)
+                break
+        return selected
+
+    def _merge_relations(
+        self,
+        merged: List[Dict[str, Any]],
+        incoming: List[Dict[str, Any]],
+        concepts: List[Dict[str, Any]],
+        *,
+        source: str | None = None,
+    ) -> int:
+        """Merge relations into ``merged``, resolving endpoints to global concepts.
+
+        Endpoints are normalized with ``_normalize_entity_name`` (the store's
+        identity normalization) and mapped to the canonical global concept text
+        and type. A relation whose origin or destination does not resolve to a
+        global concept is dropped and counted (never stored with the store's
+        fallback ``CONCEPT`` node). Relations are deduplicated by normalized
+        ``(origin, destination, type)`` preserving first/importance order; the
+        first occurrence wins. ``_norm_origin``/``_norm_destination`` are set to
+        the canonical concept text casefolded so ``_store_concept_relations``
+        resolves the endpoint types from the concept index.
+
+        Returns the number of relations dropped because of an unknown endpoint.
+        """
+        concept_index: Dict[str, Dict[str, Any]] = {}
+        for concept in concepts:
+            if not isinstance(concept, dict):
+                continue
+            text = str(concept.get("text") or "").strip()
+            key = _normalize_entity_name(text)
+            if key and key not in concept_index:
+                concept_index[key] = concept
+
+        seen: set[Tuple[str, str, str]] = set()
+        for relation in merged:
+            if not isinstance(relation, dict):
+                continue
+            origin_key = _normalize_entity_name(
+                str(relation.get("origin") or "")
+            )
+            destination_key = _normalize_entity_name(
+                str(relation.get("destination") or "")
+            )
+            relation_type = str(relation.get("type") or "").strip().upper()
+            if origin_key and destination_key and relation_type:
+                seen.add((origin_key, destination_key, relation_type))
+
+        dropped = 0
+        for relation in incoming:
+            if not isinstance(relation, dict):
+                dropped += 1
+                continue
+            origin = str(relation.get("origin") or "").strip()
+            destination = str(relation.get("destination") or "").strip()
+            relation_type = str(relation.get("type") or "").strip().upper()
+            if not origin or not destination or not relation_type:
+                dropped += 1
+                continue
+            origin_concept = concept_index.get(_normalize_entity_name(origin))
+            destination_concept = concept_index.get(
+                _normalize_entity_name(destination)
+            )
+            if origin_concept is None or destination_concept is None:
+                dropped += 1
+                continue
+            origin_text = str(origin_concept.get("text") or "").strip()
+            destination_text = str(destination_concept.get("text") or "").strip()
+            if not origin_text or not destination_text:
+                dropped += 1
+                continue
+            dedupe_key = (
+                _normalize_entity_name(origin_text),
+                _normalize_entity_name(destination_text),
+                relation_type,
+            )
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            merged.append(
+                {
+                    "type": relation_type,
+                    "origin": origin_text,
+                    "destination": destination_text,
+                    "text": str(relation.get("text") or "").strip(),
+                    "_norm_origin": origin_text.casefold(),
+                    "_norm_destination": destination_text.casefold(),
+                }
+            )
+        if dropped:
+            log.warning(
+                f"[GraphRAG] Dropped {dropped} relation(s) with unknown "
+                f"endpoints for '{source or 'unknown'}'"
+            )
+        return dropped
+
+    async def _extract_relations_in_groups(
+        self,
+        concepts: List[Dict[str, Any]],
+        batches: List[Dict[str, Any]],
+        *,
+        llm: Any,
+        attempt: int = 1,
+        source: str | None = None,
+    ) -> Dict[str, Any]:
+        """Stage 2: extract relations over sliding groups of all global concepts.
+
+        Groups are planned deterministically over the global deduplicated
+        concepts in importance order (``_plan_relation_groups``) and processed
+        sequentially. Each group gets its canonical concept list and bounded
+        relevant batch text snippets (``_select_relation_text_snippets``) and
+        reuses ``_run_extraction_batch_with_split`` with a relations-only
+        ``extract_fn`` so provider length limits split recursively. Relations
+        from all groups are merged/deduplicated against the global concepts
+        (``_merge_relations``), dropping unknown endpoints before the caller's
+        single store. A group failure propagates its ``not_ready``/``error``
+        outcome unchanged and nothing is stored here.
+        """
+        plan = self._plan_relation_groups(concepts, source=source)
+        groups = plan["groups"]
+        if not groups:
+            return {
+                "status": "done",
+                "concepts": [],
+                "relations": [],
+                "processed": 0,
+                "dropped_unknown_endpoints": 0,
+            }
+        raw_relations: List[Dict[str, Any]] = []
+        total_groups = plan["total_groups"]
+        for group in groups:
+            group_index = group["group_index"]
+            group_concepts = group["concepts"]
+            group_scope = f"group {group_index + 1} of {total_groups}"
+            group_text = self._format_group_concepts(group_concepts)
+            snippets = self._select_relation_text_snippets(
+                batches, group_concepts
+            )
+            if not snippets:
+                continue
+
+            async def extract_fn(
+                text: str,
+                *,
+                llm: Any,
+                attempt: int = 1,
+                source: str | None = None,
+                _group_text: str = group_text,
+                _group_scope: str = group_scope,
+            ) -> Dict[str, Any]:
+                return await self._llm_extract_relations_group(
+                    text,
+                    group_concepts=_group_text,
+                    group_scope=_group_scope,
+                    llm=llm,
+                    attempt=attempt,
+                    source=source,
+                )
+
+            outcome = await self._run_extraction_batch_with_split(
+                snippets,
+                llm=llm,
+                attempt=attempt,
+                source=source,
+                extract_fn=extract_fn,
+            )
+            if outcome.get("status") != "done":
+                return outcome
+            raw_relations.extend(outcome.get("relations", []))
+
+        merged: List[Dict[str, Any]] = []
+        dropped = self._merge_relations(
+            merged, raw_relations, concepts, source=source
+        )
+        return {
+            "status": "done",
+            "concepts": [],
+            "relations": merged,
+            "processed": len(merged),
+            "dropped_unknown_endpoints": dropped,
+        }
+
+    def _handle_extraction_failure(
+        self,
+        outcome: Dict[str, Any],
+        source: str,
+        provenance: str,
+    ) -> Dict[str, Any]:
+        """Log a non-done extraction outcome and clear terminal state.
+
+        ``not_ready`` keeps the per-source attempt counter and timeout
+        multiplier (the timeout escalation already happened in the LLM helper);
+        ``error`` clears both so a later retry starts fresh.
+        """
+        status = outcome.get("status")
+        log.warning(
+            f"[GraphRAG] Concept relation extraction for '{source}' did not "
+            f"complete: status={status} reason={outcome.get('reason')}"
+        )
+        if status == "error":
+            self._clear_concept_attempt(provenance)
+            self._clear_concept_timeout(provenance)
+        return outcome
+
     @staticmethod
     def _is_usable_llm(llm: Any) -> bool:
         """A configured LLM that can actually extract (never the dumb default)."""
@@ -7550,7 +7966,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                     "relations": [],
                     "processed": 0,
                 }
-            dropped = self._count_dropped_items(raw, concepts, [])
+            raw_concepts, _ = self._raw_item_counts(raw)
+            dropped = max(0, raw_concepts - len(concepts))
             if dropped > 0:
                 return {
                     "status": "error",
@@ -7600,6 +8017,15 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             data = self._parse_concept_relations(raw)
             concepts = data.get("concepts", [])
             relations = data.get("relations", [])
+            dropped = self._count_dropped_items(raw, concepts, relations)
+            if dropped > 0:
+                return {
+                    "status": "error",
+                    "reason": (
+                        f"partial LLM extraction: dropped={dropped} item(s); "
+                        f"raw={raw[:300]!r}"
+                    ),
+                }
             if not concepts:
                 log.warning(
                     f"[GraphRAG] LLM concept extraction produced empty concepts "
@@ -7619,15 +8045,6 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                     "reason": (
                         "unparsable LLM extraction "
                         f"after {attempt} attempt(s); raw={raw[:300]!r}"
-                    ),
-                }
-            dropped = self._count_dropped_items(raw, concepts, relations)
-            if dropped > 0:
-                return {
-                    "status": "error",
-                    "reason": (
-                        f"partial LLM extraction: dropped={dropped} item(s); "
-                        f"raw={raw[:300]!r}"
                     ),
                 }
             concepts, _ = self._enforce_extraction_caps(
@@ -7672,6 +8089,208 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 }
             log.warning(
                 f"[GraphRAG] Transient LLM concept extraction failure (attempt "
+                f"{attempt}): {type(e).__name__}: {e}"
+            )
+            return {
+                "status": "not_ready",
+                "reason": (
+                    "transient LLM extraction failure: "
+                    f"{type(e).__name__}: {e}"
+                ),
+                "retry_after": 5,
+            }
+
+    async def _llm_extract_relations_group(
+        self,
+        text: str,
+        *,
+        group_concepts: str = "(none)",
+        group_scope: str = "group 1 of 1",
+        llm: Any = None,
+        attempt: int = 1,
+        source: str | None = None,
+    ) -> Dict[str, Any]:
+        """Extract relations for one concept group with the relations-only prompt/model.
+
+        Renders ``RELATION_GROUP_EXTRACTION_TEMPLATE`` with the raw concept and
+        relation definitions, the relation importance guidance, the per-call
+        relation cap, the group's canonical concepts, the bounded text snippets
+        and the group scope (``.replace`` because the template contains JSON
+        braces). Uses the capped ``RelationGroupOutput`` model and the shared
+        structured-call fallbacks (reasoning/max_tokens), then applies the same
+        native/lenient parsing, dropped-item gate and importance-order cap
+        enforcement as the combined path. Returns ``length_limit`` for provider
+        length limits so the batch runner can split; ``not_ready``/``error``
+        are truthful and never a silent ``done``.
+        """
+        if not self._is_usable_llm(llm):
+            log.error("[GraphRAG] No usable LLM configured for graph relation extraction")
+            return {
+                "status": "error",
+                "reason": "no LLM configured for graph relation extraction",
+            }
+        max_relations = self._concept_relation_max_per_call
+        prompt = (
+            RELATION_GROUP_EXTRACTION_TEMPLATE
+            .replace("{concept_definitions}", self._raw_concept_definitions)
+            .replace("{relation_definitions}", self._raw_relation_definitions)
+            .replace(
+                "{importance_guidance}",
+                self._relation_importance_guidance or "",
+            )
+            .replace("{max_relations}", str(max_relations))
+            .replace("{group_concepts}", group_concepts or "(none)")
+            .replace("{text_snippets}", text)
+            .replace("{group_scope}", group_scope or "group 1 of 1")
+        )
+        output_model = self._build_llm_output_model("relations")
+        call_timeout = self._concept_timeout_seconds(source)
+        try:
+            result = await self._run_structured_extraction_with_fallbacks(
+                prompt, llm, output_model, call_timeout
+            )
+            model = result.model
+            if hasattr(model, "model_dump"):
+                data = model.model_dump()
+            else:
+                data = model or {}
+            relations = data.get("relations") or []
+            raw = getattr(result, "text", "") or ""
+            _, relations = self._drop_unstorable_items([], relations)
+            if not relations:
+                log.warning(
+                    f"[GraphRAG] LLM relation extraction produced empty relations "
+                    f"(valid empty result); raw={raw[:300]!r}"
+                )
+                return {
+                    "status": "done",
+                    "concepts": [],
+                    "relations": [],
+                    "processed": 0,
+                }
+            _, raw_relations = self._raw_item_counts(raw)
+            dropped = max(0, raw_relations - len(relations))
+            if dropped > 0:
+                return {
+                    "status": "error",
+                    "reason": (
+                        f"partial LLM extraction: dropped={dropped} item(s); "
+                        f"raw={raw[:300]!r}"
+                    ),
+                }
+            _, relations = self._enforce_extraction_caps(
+                [], relations, prompt_mode="default", source=source
+            )
+            return {"status": "done", "concepts": [], "relations": relations}
+        except StructuredLLMError as e:
+            if _is_reasoning_mandatory_error(e):
+                log.error(
+                    "[GraphRAG] Reasoning cannot be disabled for this model "
+                    f"and the effort=low fallback also failed: {e}"
+                )
+                return {
+                    "status": "error",
+                    "reason": f"reasoning cannot be disabled for this model: {e}",
+                }
+            if _is_length_limit_error(e):
+                log.warning(
+                    f"[GraphRAG] LLM relation extraction hit a provider length "
+                    f"limit (attempt {attempt}): {e}"
+                )
+                return {
+                    "status": "length_limit",
+                    "reason": f"provider length limit: {e}",
+                }
+            raw = e.raw_text or ""
+            if not raw.strip():
+                log.warning(
+                    f"[GraphRAG] Transient structured LLM failure (attempt "
+                    f"{attempt}): {e}"
+                )
+                return {
+                    "status": "not_ready",
+                    "reason": f"transient structured LLM failure: {e}",
+                    "retry_after": 5,
+                }
+            log.warning(
+                f"[GraphRAG] Structured LLM relation extraction failed (attempt "
+                f"{attempt}), falling back to lenient parsing: {e}"
+            )
+            data = self._parse_concept_relations(raw)
+            concepts = data.get("concepts", [])
+            relations = data.get("relations", [])
+            dropped = self._count_dropped_items(raw, concepts, relations)
+            if dropped > 0:
+                return {
+                    "status": "error",
+                    "reason": (
+                        f"partial LLM extraction: dropped={dropped} item(s); "
+                        f"raw={raw[:300]!r}"
+                    ),
+                }
+            if not relations:
+                log.warning(
+                    f"[GraphRAG] LLM relation extraction produced empty relations "
+                    f"(attempt {attempt}); raw={raw[:300]!r}"
+                )
+                if attempt <= 1:
+                    return {
+                        "status": "not_ready",
+                        "reason": (
+                            "unparsable LLM extraction "
+                            f"(attempt {attempt}); raw={raw[:300]!r}"
+                        ),
+                        "retry_after": 5,
+                    }
+                return {
+                    "status": "error",
+                    "reason": (
+                        "unparsable LLM extraction "
+                        f"after {attempt} attempt(s); raw={raw[:300]!r}"
+                    ),
+                }
+            _, relations = self._enforce_extraction_caps(
+                [], relations, prompt_mode="default", source=source
+            )
+            return {"status": "done", "concepts": [], "relations": relations}
+        except Exception as e:  # noqa: BLE001 - client failure or timeout
+            if _is_length_limit_error(e):
+                log.warning(
+                    f"[GraphRAG] LLM relation extraction hit a provider length "
+                    f"limit (attempt {attempt}): {type(e).__name__}: {e}"
+                )
+                return {
+                    "status": "length_limit",
+                    "reason": (
+                        f"provider length limit: {type(e).__name__}: {e}"
+                    ),
+                }
+            if _is_timeout_error(e):
+                log.warning(
+                    f"[GraphRAG] LLM relation extraction timed out after "
+                    f"{call_timeout:g}s (attempt {attempt}): "
+                    f"{type(e).__name__}: {e}"
+                )
+                if self._escalate_concept_timeout(source):
+                    next_timeout = self._concept_timeout_seconds(source)
+                    return {
+                        "status": "not_ready",
+                        "reason": (
+                            f"LLM extraction timed out after {call_timeout:g}s "
+                            f"(attempt {attempt}); retrying with "
+                            f"{next_timeout:g}s"
+                        ),
+                        "retry_after": 5,
+                    }
+                return {
+                    "status": "error",
+                    "reason": (
+                        f"LLM extraction timed out after {call_timeout:g}s "
+                        f"after {attempt} attempt(s)"
+                    ),
+                }
+            log.warning(
+                f"[GraphRAG] Transient LLM relation extraction failure (attempt "
                 f"{attempt}): {type(e).__name__}: {e}"
             )
             return {

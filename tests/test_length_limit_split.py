@@ -616,7 +616,9 @@ if __name__ == "__main__":
             "alpha-beta",
             "beta-alpha",
         ], stored
-        assert FakeStructuredLLM.calls == 3, FakeStructuredLLM.calls
+        # Two-stage default path: Stage 1 splits the concept batch (1 + 2
+        # children) and Stage 2 splits the relation group (1 + 2 children).
+        assert FakeStructuredLLM.calls == 6, FakeStructuredLLM.calls
         assert handler._concept_timeout_factors == {}, handler._concept_timeout_factors
         print("PASS _extract_concept_relations splits, merges and stores once")
 

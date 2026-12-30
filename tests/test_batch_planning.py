@@ -398,28 +398,38 @@ if __name__ == "__main__":
             make_point(f"p{i}", f"{i}" + "x" * 3999, {"source": "big.pdf", "chunk_index": i})
             for i in range(5)
         ]
-        captured = {}
+        captured_texts = []
 
-        async def fake_llm(text, llm=None, attempt=None, source=None):
-            captured["text"] = text
+        async def fake_concepts(text, **kwargs):
+            captured_texts.append(text)
             return {
                 "status": "done",
                 "concepts": [{"type": "CONCEPT", "text": "X"}],
                 "relations": [],
             }
 
+        async def fake_relations(concepts, batches, **kwargs):
+            return {
+                "status": "done",
+                "concepts": [],
+                "relations": [],
+                "processed": 0,
+            }
+
         async def fake_store(*args, **kwargs):
             return None
 
-        handler._llm_extract_relations = fake_llm
+        handler._llm_extract_concepts_batch = fake_concepts
+        handler._extract_relations_in_groups = fake_relations
         handler._store_concept_relations = fake_store
         outcome = await handler._extract_concept_relations("big.pdf", points, llm=object())
         assert outcome["status"] == "done", outcome
         expected = "\n\n".join(p.payload["page_content"] for p in points)
-        assert captured["text"] == expected
-        assert len(captured["text"]) == 5 * 4000 + 4 * 2
-        assert " [truncated]" not in captured["text"]
-        assert all(p.payload["page_content"] in captured["text"] for p in points)
+        joined = "\n\n".join(captured_texts)
+        assert joined == expected
+        assert len(joined) == 5 * 4000 + 4 * 2
+        assert " [truncated]" not in joined
+        assert all(p.payload["page_content"] in joined for p in points)
 
         # Settings-driven max-batches truncation: only planned batches reach the LLM and a warning is logged.
         small = make_handler(
@@ -431,17 +441,18 @@ if __name__ == "__main__":
             make_point(f"q{i}", chr(ord("a") + i) * 40, {"source": "small.pdf", "chunk_index": i})
             for i in range(10)
         ]
-        captured_small = {}
+        captured_small_texts = []
 
-        async def fake_llm_small(text, llm=None, attempt=None, source=None):
-            captured_small["text"] = text
+        async def fake_concepts_small(text, **kwargs):
+            captured_small_texts.append(text)
             return {
                 "status": "done",
                 "concepts": [{"type": "CONCEPT", "text": "X"}],
                 "relations": [],
             }
 
-        small._llm_extract_relations = fake_llm_small
+        small._llm_extract_concepts_batch = fake_concepts_small
+        small._extract_relations_in_groups = fake_relations
         small._store_concept_relations = fake_store
         recorder = LogRecorder()
         with patch.object(graphrag_handler, "log", recorder):
@@ -450,14 +461,15 @@ if __name__ == "__main__":
             )
         assert outcome_small["status"] == "done", outcome_small
         expected_small = "\n\n".join(p.payload["page_content"] for p in small_points[:6])
-        assert captured_small["text"] == expected_small
-        assert "g" * 40 not in captured_small["text"]
+        joined_small = "\n\n".join(captured_small_texts)
+        assert joined_small == expected_small
+        assert "g" * 40 not in joined_small
         assert any(
             "small.pdf" in w and "6/10" in w and "240/400" in w for w in recorder.warnings
         ), recorder.warnings
         print("PASS _extract_concept_relations uses planner and no hardcoded 12k")
 
-    async def test_extract_concept_relations_dedupes_overlap_points():
+    async def test_extract_concept_relations_overlap_batches_and_global_dedupe():
         handler = make_handler(
             concept_extraction_batch_chars=100,
             concept_extraction_max_batches=10,
@@ -467,27 +479,44 @@ if __name__ == "__main__":
             make_point(f"p{i}", chr(ord("a") + i) * 40, {"source": "s.pdf", "chunk_index": i})
             for i in range(5)
         ]
-        captured = {}
+        captured_texts = []
+        stored = []
 
-        async def fake_llm(text, llm=None, attempt=None, source=None):
-            captured["text"] = text
+        async def fake_concepts(text, **kwargs):
+            captured_texts.append(text)
             return {
                 "status": "done",
                 "concepts": [{"type": "CONCEPT", "text": "X"}],
                 "relations": [],
             }
 
-        async def fake_store(*args, **kwargs):
-            return None
+        async def fake_relations(concepts, batches, **kwargs):
+            return {
+                "status": "done",
+                "concepts": [],
+                "relations": [],
+                "processed": 0,
+            }
 
-        handler._llm_extract_relations = fake_llm
+        async def fake_store(tenant_id, relations, **kwargs):
+            stored.append(relations)
+
+        handler._llm_extract_concepts_batch = fake_concepts
+        handler._extract_relations_in_groups = fake_relations
         handler._store_concept_relations = fake_store
         outcome = await handler._extract_concept_relations("s.pdf", points, llm=object())
         assert outcome["status"] == "done", outcome
-        assert captured["text"] == "\n\n".join(p.payload["page_content"] for p in points)
-        assert captured["text"].count("c" * 40) == 1
+        # The planner emits two overlapping batches; each batch is extracted
+        # separately and the global concept merge dedupes the repeated concept.
+        assert captured_texts == [
+            "\n\n".join(p.payload["page_content"] for p in points[:3]),
+            "\n\n".join(p.payload["page_content"] for p in points[2:]),
+        ], captured_texts
+        assert captured_texts[0].count("c" * 40) == 1
+        assert captured_texts[1].count("c" * 40) == 1
+        assert len(stored) == 1 and [c["text"] for c in stored[0]["concepts"]] == ["X"], stored
 
-        # id-less points dedupe by arrival index.
+        # id-less points are planned by arrival index the same way.
         idless = [
             types.SimpleNamespace(
                 id=None,
@@ -500,25 +529,26 @@ if __name__ == "__main__":
             )
             for i in range(5)
         ]
-        captured_idless = {}
+        captured_idless = []
 
-        async def fake_llm_idless(text, llm=None, attempt=None, source=None):
-            captured_idless["text"] = text
+        async def fake_concepts_idless(text, **kwargs):
+            captured_idless.append(text)
             return {
                 "status": "done",
                 "concepts": [{"type": "CONCEPT", "text": "X"}],
                 "relations": [],
             }
 
-        handler._llm_extract_relations = fake_llm_idless
+        handler._llm_extract_concepts_batch = fake_concepts_idless
         outcome_idless = await handler._extract_concept_relations(
             "idless.pdf", idless, llm=object()
         )
         assert outcome_idless["status"] == "done", outcome_idless
-        assert captured_idless["text"] == "\n\n".join(
-            p.payload["page_content"] for p in idless
-        )
-        print("PASS _extract_concept_relations dedupes overlap points by id/arrival")
+        assert captured_idless == [
+            "\n\n".join(p.payload["page_content"] for p in idless[:3]),
+            "\n\n".join(p.payload["page_content"] for p in idless[2:]),
+        ], captured_idless
+        print("PASS _extract_concept_relations overlap batches and global dedupe")
 
     async def test_extract_concept_relations_empty_blank_and_filtered_paths_unchanged():
         handler = make_handler()
@@ -567,7 +597,7 @@ if __name__ == "__main__":
         test_selector_budget_from_settings_and_explicit_override,
         test_phase_selector_uses_settings_budget,
         test_extract_concept_relations_uses_planner_and_no_hardcoded_12k,
-        test_extract_concept_relations_dedupes_overlap_points,
+        test_extract_concept_relations_overlap_batches_and_global_dedupe,
         test_extract_concept_relations_empty_blank_and_filtered_paths_unchanged,
     ]
 
