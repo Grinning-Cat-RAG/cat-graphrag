@@ -895,13 +895,14 @@ if __name__ == "__main__":
         captured = {}
 
         async def spy_extract(source, stored_points, stray_cat=None, gen=None, llm=None, stored_count=None,
-                              document_ids=None):
+                              document_ids=None, collection_name=None, chat_id=None):
             captured["source"] = source
             captured["stored_points"] = list(stored_points)
             captured["stored_count"] = stored_count
             captured["document_ids"] = document_ids
             return await original_extract(source, stored_points, stray_cat=stray_cat, gen=gen, llm=llm,
-                                          stored_count=stored_count, document_ids=document_ids)
+                                          stored_count=stored_count, document_ids=document_ids,
+                                          collection_name=collection_name, chat_id=chat_id)
 
         original_extract = handler._extract_concept_relations
         handler._extract_concept_relations = spy_extract
@@ -958,13 +959,14 @@ if __name__ == "__main__":
         captured = {}
 
         async def spy_extract(source, stored_points, stray_cat=None, gen=None, llm=None, stored_count=None,
-                              document_ids=None):
+                              document_ids=None, collection_name=None, chat_id=None):
             captured["source"] = source
             captured["stored_points"] = list(stored_points)
             captured["stored_count"] = stored_count
             captured["document_ids"] = list(document_ids or [])
             return await original_extract(source, stored_points, stray_cat=stray_cat, gen=gen, llm=llm,
-                                          stored_count=stored_count, document_ids=document_ids)
+                                          stored_count=stored_count, document_ids=document_ids,
+                                          collection_name=collection_name, chat_id=chat_id)
 
         original_extract = handler._extract_concept_relations
         handler._extract_concept_relations = spy_extract
@@ -1337,11 +1339,13 @@ if __name__ == "__main__":
             captured_bin = {}
 
             async def spy_extract_bin(source, stored_points, stray_cat=None, gen=None, llm=None,
-                                      stored_count=None, document_ids=None):
+                                      stored_count=None, document_ids=None, collection_name=None,
+                                      chat_id=None):
                 captured_bin["document_ids"] = list(document_ids or [])
                 return await original_extract_bin(
                     source, stored_points, stray_cat=stray_cat, gen=gen, llm=llm,
                     stored_count=stored_count, document_ids=document_ids,
+                    collection_name=collection_name, chat_id=chat_id,
                 )
 
             original_extract_bin = handler_bin2._extract_concept_relations

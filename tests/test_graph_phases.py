@@ -91,7 +91,7 @@ if __name__ == "__main__":
             by_id = {p.id: p for p in ordered}
             assert by_id[SPACY].depends_on == ("embedding",)
             assert by_id[LLM].depends_on == (SPACY,)
-            assert by_id[LLM].not_ready_budget_seconds == 1500
+            assert by_id[LLM].not_ready_budget_seconds == 3600
             env.cat.vector_memory_handler = object()
             ordered = await engine.collect_phases(env.rh, env.cat)
             assert [p.id for p in ordered] == ["parsing_chunking", "embedding"], [p.id for p in ordered]

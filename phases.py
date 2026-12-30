@@ -514,11 +514,11 @@ class GraphConceptPhase(_GraphPhase):
     depends_on = (GRAPH_SPACY_PHASE,)
     _reuse_required_upstream = (GRAPH_SPACY_PHASE, PHASE_EMBEDDING)
     # An LLM-backed phase must not hold its source for the generic hour of
-    # ``not_ready``. The concept extraction escalates the per-source call
-    # timeout after timeouts (1x -> 2x -> 4x); at the default 180 s base timeout
-    # that sequence is 1260 s plus the two 5 s retry sleeps, so 1500 s lets the
-    # 4x attempt run instead of cutting it off at the old 300 s budget.
-    not_ready_budget_seconds = 1500.0
+    # ``not_ready``. Batched concept/relation extraction retries with
+    # independent per-batch timeouts (1x -> 2x -> 4x) and persistent progress,
+    # so the default phase budget is one hour; the environment override
+    # ``CAT_INGESTION_LLM_PHASE_NOT_READY_BUDGET_SECONDS`` still applies.
+    not_ready_budget_seconds = 3600.0
     not_ready_budget_env = "CAT_INGESTION_LLM_PHASE_NOT_READY_BUDGET_SECONDS"
 
     async def settings(self, cat) -> Any:

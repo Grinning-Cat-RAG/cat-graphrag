@@ -374,7 +374,8 @@ if __name__ == "__main__":
 
         async def fake_extract(
             source, stored_points, stray_cat=None, gen=None, llm=None,
-            stored_count=None, document_ids=None,
+            stored_count=None, document_ids=None, collection_name=None,
+            chat_id=None,
         ):
             captured["ids"] = [p.id for p in stored_points]
             return {"status": "done", "processed": 0}
