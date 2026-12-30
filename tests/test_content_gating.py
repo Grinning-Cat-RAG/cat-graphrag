@@ -197,11 +197,18 @@ if __name__ == "__main__":
         def create_model(name, **kwargs):
             return type(name, (BaseModel,), {})
 
+        def model_validator(*args, **kwargs):
+            def decorator(fn):
+                return fn
+
+            return decorator
+
         pydantic_mod.Field = Field
         pydantic_mod.ConfigDict = ConfigDict
         pydantic_mod.BaseModel = BaseModel
         pydantic_mod.BeforeValidator = BeforeValidator
         pydantic_mod.create_model = create_model
+        pydantic_mod.model_validator = model_validator
         sys.modules["pydantic"] = pydantic_mod
 
 

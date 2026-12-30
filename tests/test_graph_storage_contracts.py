@@ -236,11 +236,18 @@ def _install_pydantic_stub():
     def create_model(name, **kwargs):
         return type(name, (BaseModel,), {})
 
+    def model_validator(*args, **kwargs):
+        def decorator(fn):
+            return fn
+
+        return decorator
+
     setattr(pydantic_mod, "Field", Field)
     setattr(pydantic_mod, "ConfigDict", ConfigDict)
     setattr(pydantic_mod, "BaseModel", BaseModel)
     setattr(pydantic_mod, "BeforeValidator", BeforeValidator)
     setattr(pydantic_mod, "create_model", create_model)
+    setattr(pydantic_mod, "model_validator", model_validator)
     sys.modules["pydantic"] = pydantic_mod
 
 
