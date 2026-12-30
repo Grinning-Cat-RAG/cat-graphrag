@@ -419,7 +419,7 @@ class GraphSpacyPhase(_GraphPhase):
         ):
             findings.append(Finding(
                 code="graph.orphan_entity", severity="warning",
-                detail=f"{orphan_entities} Entity nodes have no incoming MENTIONS in the tenant",
+                detail=f"{orphan_entities} Entity nodes have no incoming MENTIONS or PROVENANCE in the tenant",
                 count=orphan_entities,
             ))
         missing_indexes: list[str] = []

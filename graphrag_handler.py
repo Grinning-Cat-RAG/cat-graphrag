@@ -5665,7 +5665,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                     LiteralString,
                     """
                     MATCH (e:Entity {tenant_id: $tenant_id})
-                    WHERE NOT (e)<-[:MENTIONS]-()
+                    WHERE NOT (e)<-[:MENTIONS]-() AND NOT (e)<-[:PROVENANCE]-()
                     RETURN count(e) AS count
                     """,
                 ),

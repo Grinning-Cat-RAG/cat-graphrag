@@ -118,7 +118,12 @@ if __name__ == "__main__":
             if "toLower(trim(e.name))" in q:
                 return FakeResult([{"count": s.get("duplicate_entities", 0)}])
             if "NOT (e)<-[:MENTIONS]-()" in q:
-                return FakeResult([{"count": s.get("orphan_entities", 0)}])
+                count = s.get("orphan_entities", 0)
+                if "NOT (e)<-[:PROVENANCE]-()" not in q:
+                    # Without the PROVENANCE guard, CONCEPT entities (PROVENANCE
+                    # only, no MENTIONS) are miscounted as orphans.
+                    count += s.get("provenance_only_entities", 0)
+                return FakeResult([{"count": count}])
             if "SHOW INDEXES" in q:
                 gen = s.get("stored_generation") or "v1"
                 records = []
@@ -172,6 +177,7 @@ if __name__ == "__main__":
             "similar_to_dangling": 0,
             "duplicate_entities": 0,
             "orphan_entities": 0,
+            "provenance_only_entities": 0,
             "document_index_dimensions": 1024,
             "entity_index_dimensions": 1024,
             "collection_embedder_config": ("fake", 1024),
@@ -395,6 +401,27 @@ if __name__ == "__main__":
         ]
         assert len(tenant_queries) == 2
         assert all(p == {"tenant_id": "tenant1"} for p in tenant_queries)
+
+    async def test_diagnose_agent_context_orphan_query_excludes_provenance_entities():
+        # CONCEPT entities carry PROVENANCE edges and no MENTIONS: they are not
+        # orphans. Real orphans (no MENTIONS and no PROVENANCE) are still counted.
+        state = make_state(orphan_entities=2, provenance_only_entities=3)
+        handler, session = make_diagnosis_handler(state)
+        context = await handler.diagnose_agent_context("declarative")
+        assert context["orphan_entities"] == 2
+        orphan_queries = [
+            q for q, _ in session.queries if "NOT (e)<-[:MENTIONS]-()" in q
+        ]
+        assert len(orphan_queries) == 1
+        assert "NOT (e)<-[:PROVENANCE]-()" in orphan_queries[0]
+        assert session.write_queries == []
+
+        # Only PROVENANCE-linked entities -> zero orphans.
+        state2 = make_state(orphan_entities=0, provenance_only_entities=3)
+        handler2, session2 = make_diagnosis_handler(state2)
+        context2 = await handler2.diagnose_agent_context("declarative")
+        assert context2["orphan_entities"] == 0
+        assert session2.write_queries == []
 
     async def test_diagnose_source_fresh_handler_no_epoch_mismatch():
         state = make_state(stored_generation="v2")
