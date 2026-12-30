@@ -16,7 +16,7 @@ the phase ``processing`` forever. These cases lock the fix:
       is left unmodified;
   (j) consecutive timeouts escalate the per-source call timeout 1x -> 2x -> 4x
       and a timeout at 4x is terminal ``error``;
-  (k) a non-timeout failure (length-limit/unparsable raw, transient client
+  (k) a non-timeout failure (unparsable raw, length-limit, transient client
       failure) leaves the current timeout multiplier unchanged;
   (l) a terminal success clears the per-source escalation state;
   (m) the escalation state is isolated per source;
@@ -733,6 +733,9 @@ if __name__ == "__main__":
         script = [
             _timeout_error(),
             graphrag_handler.StructuredLLMError(
+                "schema validation failed", "not json at all"
+            ),
+            graphrag_handler.StructuredLLMError(
                 "output length limit exceeded", "not json at all"
             ),
             graphrag_handler.StructuredLLMError("transient client failure", ""),
@@ -741,7 +744,7 @@ if __name__ == "__main__":
         ]
         try:
             outcomes, recorded = await _run_scripted(
-                handler, "src-k", [1, 1, 1, 2, 3], script
+                handler, "src-k", [1, 1, 1, 1, 2, 3], script
             )
         finally:
             _set_env(None)
@@ -749,11 +752,12 @@ if __name__ == "__main__":
         assert [o["status"] for o in outcomes] == [
             "not_ready",
             "not_ready",
+            "length_limit",
             "not_ready",
             "not_ready",
             "error",
         ], outcomes
-        assert recorded == [10.0, 20.0, 20.0, 20.0, 40.0], recorded
+        assert recorded == [10.0, 20.0, 20.0, 20.0, 20.0, 40.0], recorded
         print("PASS (k) non-timeout failures keep the current timeout")
 
     async def test_l_success_resets_timeout_escalation():

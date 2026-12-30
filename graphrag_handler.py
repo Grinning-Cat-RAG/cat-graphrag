@@ -371,6 +371,165 @@ def _is_timeout_error(error: BaseException) -> bool:
     return "timeout" in type(error).__name__.lower()
 
 
+def _error_attr(error: BaseException, name: str) -> Any:
+    """Read ``name`` from ``error`` or a nested response/body/error container."""
+    value = getattr(error, name, None)
+    if value is not None:
+        return value
+    for container_name in ("response", "body", "error", "details"):
+        container = getattr(error, container_name, None)
+        if isinstance(container, dict):
+            if name in container:
+                return container[name]
+        elif container is not None:
+            value = getattr(container, name, None)
+            if value is not None:
+                return value
+    return None
+
+
+def _positive_number(value: Any) -> bool:
+    """Whether ``value`` is a positive int/float (never a bool)."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return value > 0
+    return False
+
+
+def _has_completion_token_signal(error: BaseException) -> bool:
+    """Whether ``error`` carries usage/completion-token signals."""
+    for name in ("completion_tokens", "output_tokens"):
+        if _positive_number(_error_attr(error, name)):
+            return True
+    usage = _error_attr(error, "usage")
+    if isinstance(usage, dict):
+        for name in ("completion_tokens", "output_tokens"):
+            if _positive_number(usage.get(name)):
+                return True
+    elif usage is not None:
+        for name in ("completion_tokens", "output_tokens"):
+            if _positive_number(getattr(usage, name, None)):
+                return True
+    return False
+
+
+def _json_is_unbalanced(text: str) -> bool:
+    """Whether ``text`` has an unclosed string or bracket/brace."""
+    stack: List[str] = []
+    in_string = False
+    escaped = False
+    pairs = {"}": "{", "]": "["}
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if not stack or stack[-1] != pairs[ch]:
+                return True
+            stack.pop()
+    return in_string or bool(stack)
+
+
+def _looks_like_truncated_json(raw: str) -> bool:
+    """Whether ``raw`` is a truncated concepts/relations JSON payload.
+
+    Requires a JSON object/array start, a ``json.loads`` failure, an unbalanced
+    payload (unclosed string/bracket) and a concepts/relations mention. A
+    balanced but malformed payload (e.g. a trailing comma) is not classified as
+    truncated, and arbitrary prose ("not json at all") never matches.
+    """
+    text = (raw or "").strip()
+    if not text or text[0] not in "{[":
+        return False
+    try:
+        json.loads(text)
+        return False
+    except (json.JSONDecodeError, ValueError):
+        pass
+    lowered = text.lower()
+    if "concept" not in lowered and "relation" not in lowered:
+        return False
+    return _json_is_unbalanced(text)
+
+
+def _is_length_limit_error(error: BaseException) -> bool:
+    """Whether ``error`` signals a provider output/context length limit.
+
+    Detects provider length-limit failures from the error message (e.g.
+    "output length limit exceeded", "maximum context length", "max_tokens",
+    "finish_reason=length", "truncated", "incomplete"), error attributes
+    (``finish_reason == "length"`` or usage/completion-token signals) and a
+    truncated JSON ``raw_text`` payload (starts with ``{``/``[``, fails
+    ``json.loads``, is unbalanced and mentions concepts/relations).
+
+    Timeouts and arbitrary malformed non-length JSON (e.g. "not json at all")
+    are never classified as length limits. A provider rejecting the per-call
+    ``max_tokens`` guard is also not a length limit.
+    """
+    if _is_timeout_error(error):
+        return False
+
+    text = str(error).lower()
+    unsupported_markers = (
+        "unsupported",
+        "not supported",
+        "unknown",
+        "unrecognized",
+        "unexpected",
+        "invalid",
+        "not allowed",
+        "rejected",
+        "cannot be used",
+    )
+    if ("max_tokens" in text or "max tokens" in text) and any(
+        marker in text for marker in unsupported_markers
+    ):
+        return False
+
+    finish_reason = _error_attr(error, "finish_reason")
+    if isinstance(finish_reason, str) and finish_reason.strip().lower() in (
+        "length",
+        "max_tokens",
+    ):
+        return True
+    if _has_completion_token_signal(error):
+        return True
+
+    if any(
+        marker in text
+        for marker in (
+            "length limit",
+            "max_tokens",
+            "max tokens",
+            "maximum context length",
+            "context length",
+            "token limit",
+            "too many tokens",
+            "truncated",
+            "incomplete",
+            "max_completion_tokens",
+            "completion tokens",
+            "completion_tokens",
+        )
+    ):
+        return True
+    if ("finish_reason" in text or "finish reason" in text) and "length" in text:
+        return True
+
+    raw = getattr(error, "raw_text", "") or ""
+    return _looks_like_truncated_json(raw)
+
+
 def _upper_str(value: Any) -> str:
     """Strip + uppercase a value before Literal validation.
 
@@ -6902,8 +7061,9 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
 
         ``stored_points`` is the selector output (the ordered prefix of the source's usable
         text points); the usable points are planned into deterministic settings-driven batches
-        (``_plan_extraction_batches``) and, for now, the unique planned point texts are joined
-        into the single extraction call. ``stored_count`` is the source's real stored point count
+        (``_plan_extraction_batches``) and the unique planned point texts are sent through the
+        split-aware batch runner (``_run_extraction_batch_with_split``), which recursively
+        splits on provider length limits. ``stored_count`` is the source's real stored point count
         when the selector returned nothing (all-binary/card source), so the empty-extraction
         warning keeps the real count. Defaults to ``len(stored_points)``. ``document_ids`` is the
         full list of the source's stored document ids for provenance (PROVENANCE edges and
@@ -7001,8 +7161,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             return {"status": "done", "processed": 0}
 
         attempt = self._next_concept_attempt(provenance)
-        outcome = await self._llm_extract_relations(
-            combined, llm=llm, attempt=attempt, source=provenance
+        outcome = await self._run_extraction_batch_with_split(
+            texts, llm=llm, attempt=attempt, source=provenance
         )
         status = outcome.get("status")
         if status != "done":
@@ -7131,8 +7291,9 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         """Extract concepts/relations and clear timeout state on terminal outcomes.
 
         ``source`` keys the per-source timeout escalation; a ``not_ready``
-        (timeout or transient) keeps the multiplier, while ``done`` or
-        ``error`` clears it.
+        (timeout or transient) keeps the multiplier, ``length_limit`` keeps it
+        too (the batch runner splits without touching timeout state), while
+        ``done`` or ``error`` clears it.
         """
         outcome = await self._llm_extract_relations_impl(
             text,
@@ -7141,7 +7302,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             attempt=attempt,
             source=source,
         )
-        if outcome.get("status") != "not_ready":
+        if outcome.get("status") in ("done", "error"):
             self._clear_concept_timeout(source)
         return outcome
 
@@ -7238,6 +7399,10 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
           client failed before producing output: timeout / 429 / 5xx / dropped
           connection) or any other exception escaping the client ->
           ``not_ready``;
+        - provider length limit (message/attribute/truncated-JSON signal) ->
+          internal ``length_limit`` (checked before the empty-raw/lenient and
+          timeout/transient branches); the batch runner splits and retries, so
+          this status never reaches the phase boundary;
         - wall-clock/client timeout -> after each timeout the per-source call
           deadline doubles (1x -> 2x -> 4x, capped at 4x) and the outcome is
           ``not_ready`` so the phase retries within its budget; a timeout at the
@@ -7383,6 +7548,15 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                     "status": "error",
                     "reason": f"reasoning cannot be disabled for this model: {e}",
                 }
+            if _is_length_limit_error(e):
+                log.warning(
+                    f"[GraphRAG] LLM extraction hit a provider length limit "
+                    f"(attempt {attempt}): {e}"
+                )
+                return {
+                    "status": "length_limit",
+                    "reason": f"provider length limit: {e}",
+                }
             raw = e.raw_text or ""
             if not raw.strip():
                 # No model text at all: the native client failed before
@@ -7442,6 +7616,17 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             )
             return {"status": "done", "concepts": concepts, "relations": relations}
         except Exception as e:  # noqa: BLE001 - client failure or timeout
+            if _is_length_limit_error(e):
+                log.warning(
+                    f"[GraphRAG] LLM extraction hit a provider length limit "
+                    f"(attempt {attempt}): {type(e).__name__}: {e}"
+                )
+                return {
+                    "status": "length_limit",
+                    "reason": (
+                        f"provider length limit: {type(e).__name__}: {e}"
+                    ),
+                }
             if _is_timeout_error(e):
                 # Adaptive timeout escalation: a timeout doubles the NEXT
                 # attempt's call deadline (1x -> 2x -> 4x) and stays transient;
@@ -7482,6 +7667,164 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 ),
                 "retry_after": 5,
             }
+
+    @staticmethod
+    def _split_text_at_separators(
+        text: str, separators: Tuple[str, ...]
+    ) -> Optional[Tuple[str, str]]:
+        """Split ``text`` at the separator occurrence closest to its midpoint.
+
+        Returns ``(left, right)`` with both sides non-empty and strictly shorter
+        than ``text``, or ``None`` when no usable separator exists. Sentence
+        separators keep the punctuation on the left side; paragraph/newline
+        separators are removed from both sides.
+        """
+        candidates: List[Tuple[int, int, int]] = []
+        midpoint = len(text) // 2
+        for separator in separators:
+            start = 0
+            while True:
+                index = text.find(separator, start)
+                if index < 0:
+                    break
+                if separator in (". ", "! ", "? "):
+                    left_end = index + 1
+                    right_start = index + len(separator)
+                else:
+                    left_end = index
+                    right_start = index + len(separator)
+                left = text[:left_end]
+                right = text[right_start:]
+                if (
+                    left.strip()
+                    and right.strip()
+                    and left != text
+                    and right != text
+                ):
+                    candidates.append(
+                        (abs(left_end - midpoint), left_end, right_start)
+                    )
+                start = index + 1
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        _, left_end, right_start = candidates[0]
+        return text[:left_end], text[right_start:]
+
+    def _split_extraction_batch(
+        self, point_texts: List[str], text: str
+    ) -> Optional[Tuple[List[str], List[str]]]:
+        """Split a length-limited batch at the first usable boundary.
+
+        Point boundary first (when multiple point texts exist), then paragraph
+        (``"\\n\\n"``), sentence (``". "``, ``"! "``, ``"? "`` or newline) and
+        character midpoint. Returns ``None`` when no split yields two non-empty,
+        strictly smaller parts.
+        """
+        if len(point_texts) > 1:
+            mid = len(point_texts) // 2
+            left = point_texts[:mid]
+            right = point_texts[mid:]
+            if left and right:
+                return left, right
+        split = self._split_text_at_separators(text, ("\n\n",))
+        if split is not None:
+            return [split[0]], [split[1]]
+        split = self._split_text_at_separators(text, (". ", "! ", "? ", "\n"))
+        if split is not None:
+            return [split[0]], [split[1]]
+        if len(text) >= 2:
+            mid = len(text) // 2
+            left, right = text[:mid], text[mid:]
+            if left.strip() and right.strip() and left != text and right != text:
+                return [left], [right]
+        return None
+
+    async def _run_extraction_batch_with_split(
+        self,
+        point_texts: List[str],
+        *,
+        llm: Any,
+        attempt: int = 1,
+        source: str | None = None,
+        depth: int = 0,
+    ) -> Dict[str, Any]:
+        """Run one extraction batch, recursively splitting on length limits.
+
+        ``point_texts`` are the ordered point contents of the batch; they are
+        joined with ``"\\n\\n"`` for the ``_llm_extract_relations`` call. A
+        ``length_limit`` outcome is split recursively, in order:
+
+        1. point boundary when more than one point text is available;
+        2. paragraph boundary (``"\\n\\n"``);
+        3. sentence boundary (``". "``, ``"! "``, ``"? "`` or newline);
+        4. character midpoint.
+
+        Splitting stops at ``concept_extraction_min_split_chars`` (the current
+        text is too small to split) or ``concept_extraction_max_split_depth``.
+        A terminal unsplittable length limit becomes ``error``; a child
+        ``not_ready``/``error`` propagates; successful children are merged by
+        concatenating concepts and relations in order (later todos dedupe).
+        ``length_limit`` is never returned to the phase boundary.
+        """
+        texts = [t for t in point_texts if isinstance(t, str) and t.strip()]
+        if not texts:
+            return {"status": "error", "reason": "no text to extract"}
+        text = "\n\n".join(texts)
+        outcome = await self._llm_extract_relations(
+            text, llm=llm, attempt=attempt, source=source
+        )
+        if outcome.get("status") != "length_limit":
+            return outcome
+
+        min_chars = max(1, int(self._concept_extraction_min_split_chars))
+        max_depth = max(0, int(self._concept_extraction_max_split_depth))
+        if depth >= max_depth or len(text) <= min_chars:
+            return {
+                "status": "error",
+                "reason": (
+                    f"provider length limit persisted at split depth {depth} "
+                    f"({len(text)} chars, min_split_chars={min_chars}, "
+                    f"max_split_depth={max_depth}): {outcome.get('reason')}"
+                ),
+            }
+
+        split = self._split_extraction_batch(texts, text)
+        if split is None:
+            return {
+                "status": "error",
+                "reason": (
+                    f"provider length limit persisted with no splittable "
+                    f"boundary at split depth {depth} ({len(text)} chars): "
+                    f"{outcome.get('reason')}"
+                ),
+            }
+        left_texts, right_texts = split
+        left = await self._run_extraction_batch_with_split(
+            left_texts,
+            llm=llm,
+            attempt=attempt,
+            source=source,
+            depth=depth + 1,
+        )
+        if left.get("status") != "done":
+            return left
+        right = await self._run_extraction_batch_with_split(
+            right_texts,
+            llm=llm,
+            attempt=attempt,
+            source=source,
+            depth=depth + 1,
+        )
+        if right.get("status") != "done":
+            return right
+        return {
+            "status": "done",
+            "concepts": list(left.get("concepts", []))
+            + list(right.get("concepts", [])),
+            "relations": list(left.get("relations", []))
+            + list(right.get("relations", [])),
+        }
 
     def _enforce_extraction_caps(
         self,
