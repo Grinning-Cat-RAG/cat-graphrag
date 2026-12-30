@@ -204,10 +204,18 @@ def _is_openrouter(llm: Any) -> bool:
 
 
 def _extraction_call_kwargs(
-    llm: Any, reasoning: Dict[str, Any] | None = None
+    llm: Any,
+    reasoning: Dict[str, Any] | None = None,
+    max_tokens: int | None = None,
 ) -> Dict[str, Any]:
-    """Per-call kwargs for the extraction invocation (never mutate ``llm``)."""
+    """Per-call kwargs for the extraction invocation (never mutate ``llm``).
+
+    ``max_tokens`` is the per-call output-token guard from the agent settings;
+    it is omitted when ``None`` (the provider-rejection fallback retry).
+    """
     kwargs: Dict[str, Any] = {"stream": False}
+    if max_tokens is not None:
+        kwargs["max_tokens"] = int(max_tokens)
     if _supports_extra_body(llm) and _is_openrouter(llm):
         kwargs["extra_body"] = {
             "reasoning": dict(reasoning or EXTRACTION_REASONING_OVERRIDE)
@@ -216,7 +224,7 @@ def _extraction_call_kwargs(
 
 
 class _NonStreamingStructuredLLM:
-    """Per-call view: no streaming (and, on OpenRouter, no reasoning) for ONE extraction call.
+    """Per-call view: no streaming, bounded output and (on OpenRouter) no reasoning for ONE extraction call.
 
     The LangChain idiom ``llm.bind(streaming=False)`` does NOT survive the
     native structured path: a ``RunnableBinding`` forwards
@@ -230,22 +238,31 @@ class _NonStreamingStructuredLLM:
     When the base URL is OpenRouter (``_is_openrouter``) it also sends the
     ``reasoning`` override through ``extra_body``: the extraction model reasons
     at effort ``high`` by default, spending most of its output on hidden
-    tokens. Other providers reject that field and never receive it. The agent's
+    tokens. Other providers reject that field and never receive it. The
+    per-call ``max_tokens`` guard is applied through the same kwargs; a
+    provider that rejects it raises a clear ``ValueError`` so the caller can
+    retry once without the guard instead of silently dropping it. The agent's
     global LLM/config is never mutated.
     """
 
     #: Exposed so a caller/test can assert streaming is off for this view.
     streaming = False
 
-    def __init__(self, llm: Any, reasoning: Dict[str, Any] | None = None):
+    def __init__(
+        self,
+        llm: Any,
+        reasoning: Dict[str, Any] | None = None,
+        max_tokens: int | None = None,
+    ):
         self._llm = llm
         #: Exposed so a caller/test can assert the per-call override.
-        self.call_kwargs = _extraction_call_kwargs(llm, reasoning)
+        self.call_kwargs = _extraction_call_kwargs(llm, reasoning, max_tokens)
 
     def with_structured_output(self, output_model: Any) -> Any:
         try:
             # ChatOpenAI/OpenRouterLLM pass extra kwargs through to
-            # ``bind_tools``, so ``stream`` and ``extra_body`` reach the request.
+            # ``bind_tools``, so ``stream``, ``max_tokens`` and ``extra_body``
+            # reach the request.
             return self._llm.with_structured_output(
                 output_model, **self.call_kwargs
             )
@@ -253,14 +270,26 @@ class _NonStreamingStructuredLLM:
             bounded = self._llm.with_structured_output(output_model)
             try:
                 return bounded.bind(**self.call_kwargs)
-            except (AttributeError, TypeError):
+            except (AttributeError, TypeError, ValueError) as bind_error:
+                if "max_tokens" in self.call_kwargs:
+                    raise ValueError(
+                        "max_tokens is not supported by this provider: "
+                        f"{bind_error}"
+                    ) from bind_error
                 return bounded
 
     async def ainvoke(self, *args: Any, **kwargs: Any) -> Any:
         call_kwargs = {**self.call_kwargs, **kwargs}
         try:
             bound = self._llm.bind(**call_kwargs)
-        except (AttributeError, TypeError):
+        except AttributeError:
+            return await self._llm.ainvoke(*args, **kwargs)
+        except (TypeError, ValueError) as error:
+            if "max_tokens" in self.call_kwargs:
+                raise ValueError(
+                    "max_tokens is not supported by this provider: "
+                    f"{error}"
+                ) from error
             return await self._llm.ainvoke(*args, **kwargs)
         return await bound.ainvoke(*args)
 
@@ -268,13 +297,29 @@ class _NonStreamingStructuredLLM:
         return getattr(self._llm, name)
 
 
-def _without_streaming(llm: Any, reasoning: Dict[str, Any] | None = None) -> Any:
-    """Return a no-streaming view of ``llm`` for the structured call (no reasoning on OpenRouter)."""
+def _without_streaming(
+    llm: Any,
+    reasoning: Dict[str, Any] | None = None,
+    max_tokens: int | None = None,
+) -> Any:
+    """Return a no-streaming view of ``llm`` for the structured call (no reasoning on OpenRouter).
+
+    ``max_tokens`` is the per-call output-token guard; a provider that rejects
+    it raises a clear ``ValueError`` so the caller can retry once without it.
+    """
     if hasattr(llm, "with_structured_output"):
-        return _NonStreamingStructuredLLM(llm, reasoning)
+        return _NonStreamingStructuredLLM(llm, reasoning, max_tokens)
+    kwargs = _extraction_call_kwargs(llm, reasoning, max_tokens)
     try:
-        return llm.bind(**_extraction_call_kwargs(llm, reasoning))
-    except (AttributeError, TypeError):
+        return llm.bind(**kwargs)
+    except AttributeError:
+        return llm
+    except (TypeError, ValueError) as error:
+        if max_tokens is not None:
+            raise ValueError(
+                "max_tokens is not supported by this provider: "
+                f"{error}"
+            ) from error
         return llm
 
 
@@ -289,6 +334,34 @@ def _is_reasoning_mandatory_error(error: BaseException) -> bool:
     """
     text = str(error).lower()
     return "reasoning is mandatory" in text and "cannot be disabled" in text
+
+
+def _is_max_tokens_unsupported_error(error: BaseException) -> bool:
+    """Whether ``error`` is a provider rejecting the per-call ``max_tokens`` guard.
+
+    Providers reject the guard either with a ``TypeError``/``ValueError`` when
+    the request is built, or with a ``StructuredLLMError`` wrapping an HTTP 400
+    such as "Unsupported parameter: 'max_tokens' is not supported with this
+    model. Use 'max_completion_tokens' instead.".
+    """
+    if isinstance(error, (TypeError, ValueError)):
+        return True
+    text = str(error).lower()
+    if "max_tokens" not in text and "max tokens" not in text:
+        return False
+    markers = (
+        "unsupported",
+        "not supported",
+        "unknown",
+        "unrecognized",
+        "unexpected",
+        "invalid",
+        "not allowed",
+        "rejected",
+        "cannot be used",
+        "max_completion_tokens",
+    )
+    return any(marker in text for marker in markers)
 
 
 def _is_timeout_error(error: BaseException) -> bool:
@@ -7072,6 +7145,78 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             self._clear_concept_timeout(source)
         return outcome
 
+    async def _run_structured_extraction_with_fallbacks(
+        self,
+        full_prompt: str,
+        llm: Any,
+        output_model: Any,
+        call_timeout: float,
+    ) -> Any:
+        """Run one structured extraction call with provider-compatible fallbacks.
+
+        The per-call ``max_tokens`` guard comes from
+        ``concept_extraction_max_output_tokens``. Two provider rejections are
+        handled once each, without mutating the agent's global LLM:
+
+        - an endpoint that mandates reasoning rejects the disabled-reasoning
+          override -> retry with effort ``low``;
+        - a provider that rejects the ``max_tokens`` guard (``TypeError`` /
+          ``ValueError`` or a ``StructuredLLMError`` clearly indicating
+          unsupported ``max_tokens``) -> retry once without the guard.
+
+        Any other failure, or a failure after the fallback was already used,
+        propagates to the caller's existing error mapping.
+        """
+        max_tokens: int | None = self._concept_extraction_max_output_tokens
+        reasoning: Dict[str, Any] | None = None
+        reasoning_fallback_used = False
+        max_tokens_fallback_used = False
+        while True:
+            try:
+                return await asyncio.wait_for(
+                    StructuredLLM().run(
+                        full_prompt,
+                        _without_streaming(llm, reasoning, max_tokens=max_tokens),
+                        output_model,
+                    ),
+                    timeout=call_timeout,
+                )
+            except StructuredLLMError as error:
+                if (
+                    _is_reasoning_mandatory_error(error)
+                    and not reasoning_fallback_used
+                ):
+                    reasoning_fallback_used = True
+                    reasoning = EXTRACTION_REASONING_FALLBACK
+                    log.warning(
+                        "[GraphRAG] Reasoning cannot be disabled for this model; "
+                        f"retrying with effort=low: {error}"
+                    )
+                    continue
+                if (
+                    max_tokens is not None
+                    and not max_tokens_fallback_used
+                    and _is_max_tokens_unsupported_error(error)
+                ):
+                    max_tokens_fallback_used = True
+                    max_tokens = None
+                    log.warning(
+                        "[GraphRAG] Provider rejected the max_tokens guard; "
+                        f"retrying once without it: {error}"
+                    )
+                    continue
+                raise
+            except (TypeError, ValueError) as error:
+                if max_tokens is not None and not max_tokens_fallback_used:
+                    max_tokens_fallback_used = True
+                    max_tokens = None
+                    log.warning(
+                        "[GraphRAG] Provider rejected the max_tokens guard; "
+                        f"retrying once without it: {error}"
+                    )
+                    continue
+                raise
+
     async def _llm_extract_relations_impl(
         self,
         text: str,
@@ -7110,7 +7255,15 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         - partial extraction (items dropped: a non-whitelisted type, blank
           endpoints, a blank concept text, a blank relation text, or a
           malformed non-list ``concepts``/``relations`` container) ->
-          ``error`` carrying ``dropped=<n>`` and a raw prefix.
+          ``error`` carrying ``dropped=<n>`` and a raw prefix;
+        - over-cap output in default prompt mode (more concepts than
+          ``concept_extraction_max_concepts_per_batch`` or more relations than
+          ``concept_relation_max_per_call``) -> truncated in order with a
+          truncation warning, never a partial-extraction error; a custom
+          prompt is not item-capped;
+        - a provider rejecting the per-call ``max_tokens`` guard -> retried
+          once without the guard; a failure after that follows the mapping
+          above.
 
         The empty/partial gate runs on both branches. A non-list container
         (``null``, a number, a dict, a string) is coerced to zero parsed items
@@ -7133,10 +7286,18 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 "reason": "no LLM configured for graph concept extraction",
             }
         # Use the per-agent prompt from settings; fall back to the built-in
-        # default when it is not configured (None / empty). The document text
-        # is concatenated after the prompt (no {text} placeholder anymore).
-        # Prompts saved while the placeholder still existed are handled too.
-        template = self._concept_relations_prompt or CONCEPT_RELATIONS_EXTRACTION_TEMPLATE
+        # default when it is not configured (None / empty) or is a known
+        # default template. The document text is concatenated after the prompt
+        # (no {text} placeholder anymore). Prompts saved while the placeholder
+        # still existed are handled too.
+        prompt_mode = _concept_relations_prompt_mode(self._concept_relations_prompt)
+        if prompt_mode == "default":
+            template = CONCEPT_RELATIONS_EXTRACTION_TEMPLATE
+        else:
+            template = (
+                self._concept_relations_prompt
+                or CONCEPT_RELATIONS_EXTRACTION_TEMPLATE
+            )
         # RAW definition strings (comments + formatting preserved verbatim,
         # todo 3) are interpolated into the prompt placeholders.
         full_prompt = template.replace("{concept_definitions}", self._raw_concept_definitions).replace("{relation_definitions}", self._raw_relation_definitions)
@@ -7150,43 +7311,20 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         # JSON-schema prompt fallback otherwise. The dynamic Pydantic output
         # model (todo 2) whitelist-enforces concept/relation types at
         # validation time.
-        output_model = self._build_llm_output_model()
+        output_model = self._build_llm_output_model("combined")
         call_timeout = self._concept_timeout_seconds(source)
         try:
             # Wall-clock deadline: streaming responses have no overall
             # deadline, so the await itself must be bounded or a stalled
             # socket keeps the phase ``processing`` forever. The structured
             # call also runs with streaming disabled for this call only
-            # (``_without_streaming``) and, on OpenRouter, with reasoning
-            # turned off: the model defaults to effort ``high``, and hidden
-            # reasoning tokens dominated the latency while the extraction only
-            # needs the final JSON.
-            try:
-                result = await asyncio.wait_for(
-                    StructuredLLM().run(
-                        full_prompt, _without_streaming(llm), output_model
-                    ),
-                    timeout=call_timeout,
-                )
-            except StructuredLLMError as first_error:
-                # Some endpoints (openai/gpt-oss-120b) MANDATE reasoning and
-                # reject ``{"enabled": False}`` with HTTP 400. Retry the SAME
-                # structured call ONCE with the smallest accepted effort; any
-                # other error is left to the outer handler unchanged.
-                if not _is_reasoning_mandatory_error(first_error):
-                    raise
-                log.warning(
-                    "[GraphRAG] Reasoning cannot be disabled for this model; "
-                    f"retrying with effort=low: {first_error}"
-                )
-                result = await asyncio.wait_for(
-                    StructuredLLM().run(
-                        full_prompt,
-                        _without_streaming(llm, EXTRACTION_REASONING_FALLBACK),
-                        output_model,
-                    ),
-                    timeout=call_timeout,
-                )
+            # (``_without_streaming``), with the per-call ``max_tokens`` guard
+            # and, on OpenRouter, with reasoning turned off: the model defaults
+            # to effort ``high``, and hidden reasoning tokens dominated the
+            # latency while the extraction only needs the final JSON.
+            result = await self._run_structured_extraction_with_fallbacks(
+                full_prompt, llm, output_model, call_timeout
+            )
             model = result.model
             if hasattr(model, "model_dump"):
                 data = model.model_dump()
@@ -7227,6 +7365,9 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                         f"raw={raw[:300]!r}"
                     ),
                 }
+            concepts, relations = self._enforce_extraction_caps(
+                concepts, relations, prompt_mode=prompt_mode, source=source
+            )
             return {"status": "done", "concepts": concepts, "relations": relations}
         except StructuredLLMError as e:
             if _is_reasoning_mandatory_error(e):
@@ -7296,6 +7437,9 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                         f"raw={raw[:300]!r}"
                     ),
                 }
+            concepts, relations = self._enforce_extraction_caps(
+                concepts, relations, prompt_mode=prompt_mode, source=source
+            )
             return {"status": "done", "concepts": concepts, "relations": relations}
         except Exception as e:  # noqa: BLE001 - client failure or timeout
             if _is_timeout_error(e):
@@ -7338,6 +7482,41 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                 ),
                 "retry_after": 5,
             }
+
+    def _enforce_extraction_caps(
+        self,
+        concepts: List[Dict[str, Any]],
+        relations: List[Dict[str, Any]],
+        *,
+        prompt_mode: str = "default",
+        source: str | None = None,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Truncate over-cap concepts/relations in order, logging a warning.
+
+        Only the default prompt mode applies the configured item caps; a
+        custom prompt keeps its full output (only the ``max_tokens`` guard and
+        later split/dedup apply). Order is preserved so the importance ordering
+        requested by the default prompts keeps the most important items.
+        """
+        if prompt_mode != "default":
+            return concepts, relations
+        max_concepts = self._concept_extraction_max_concepts_per_batch
+        max_relations = self._concept_relation_max_per_call
+        if len(concepts) > max_concepts:
+            log.warning(
+                f"[GraphRAG] Truncating {len(concepts)} concepts to "
+                f"{max_concepts} for '{source or 'unknown'}' "
+                "(importance order preserved)"
+            )
+            concepts = concepts[:max_concepts]
+        if len(relations) > max_relations:
+            log.warning(
+                f"[GraphRAG] Truncating {len(relations)} relations to "
+                f"{max_relations} for '{source or 'unknown'}' "
+                "(importance order preserved)"
+            )
+            relations = relations[:max_relations]
+        return concepts, relations
 
     @staticmethod
     def _drop_unstorable_items(
@@ -7902,9 +8081,20 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
                     f"reason={outcome.get('reason')}"
                 )
 
-    def _build_llm_output_model(self) -> type[BaseModel]:
+    def _build_llm_output_model(self, kind: str = "combined") -> type[BaseModel]:
         """Dynamically build the Pydantic output model for structured LLM
         concept/relation extraction (todo 2, mygraph-structured-llm-extraction).
+
+        ``kind`` selects the output shape:
+
+        - ``"combined"`` (default): the legacy ``ExtractionResult`` with
+          unbounded ``concepts`` and ``relations`` lists (custom prompts and
+          the current combined default path);
+        - ``"concepts"``: ``ConceptBatchOutput`` with ``concepts`` capped at
+          ``concept_extraction_max_concepts_per_batch`` (``maxItems`` in the
+          JSON schema);
+        - ``"relations"``: ``RelationGroupOutput`` with ``relations`` capped at
+          ``concept_relation_max_per_call`` (``maxItems`` in the JSON schema).
 
         The ``type`` fields are Literal unions over the configured
         concept/relation definition keys (uppercased by ``parse_definitions``),
@@ -7948,6 +8138,24 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             # rejecting the whole payload at validation time.
             text=(str, ...),
         )
+        if kind == "concepts":
+            return create_model(
+                "ConceptBatchOutput",
+                concepts=(
+                    List[Concept],
+                    Field(max_length=self._concept_extraction_max_concepts_per_batch),
+                ),
+            )
+        if kind == "relations":
+            return create_model(
+                "RelationGroupOutput",
+                relations=(
+                    List[Relation],
+                    Field(max_length=self._concept_relation_max_per_call),
+                ),
+            )
+        if kind != "combined":
+            raise ValueError(f"unknown extraction output model kind: {kind!r}")
         return create_model(
             "ExtractionResult",
             concepts=(List[Concept], ...),
@@ -8345,6 +8553,87 @@ Return ONLY a valid JSON object with two arrays, "concepts" and "relations", and
 
 Text:
 {text}"""
+
+CONCEPT_BATCH_EXTRACTION_TEMPLATE = """# Concept batch extraction
+You are a concept extraction system for educational content. Analyse the text of this batch and extract the meaningful concepts that would help a student navigate the material and understand its structure.
+
+{concept_definitions}
+
+{importance_guidance}
+
+Extract at most {max_concepts} concepts from this batch. Return concepts ordered by descending importance (most important first); if more than {max_concepts} concepts are present, keep only the {max_concepts} most important ones.
+
+Batch scope: {batch_scope}
+
+Concepts already extracted from earlier batches:
+{known_concepts}
+
+Return ONLY NEW concepts that are not already in the known concepts list. When a concept matches an existing known concept, reuse its existing canonical name or synonym instead of creating a duplicate.
+
+For each concept, return a JSON object with:
+- "text": short noun phrase, max 3 words
+- "type": one of the defined concept types above
+
+Only extract concepts that are explicitly stated or clearly implied in the text. Do not invent concepts absent from the text.
+Return ONLY a valid JSON object with one array, "concepts", and no additional text. If nothing matches return {"concepts": []}.
+
+Text:
+{text}"""
+
+RELATION_GROUP_EXTRACTION_TEMPLATE = """# Relation group extraction
+You are a concept relation extraction system for educational content. Analyse the text snippets below and extract meaningful conceptual relationships between the concepts in this group that would help a student navigate the material and understand its structure. When multiple relation types could apply to the same pair, prefer PREREQUISITE_FOR or BUILDS_UPON if a learning-order or foundational dependency is present.
+
+{concept_definitions}
+
+{relation_definitions}
+
+{importance_guidance}
+
+Extract at most {max_relations} relations for this group. Return relations ordered by descending importance (most important first); if more than {max_relations} relations are present, keep only the {max_relations} most important ones.
+
+Group scope: {group_scope}
+
+Concepts in this group (use these canonical names as relation endpoints):
+{group_concepts}
+
+Text snippets:
+{text_snippets}
+
+For each pair of related concepts, return a JSON object with:
+- "origin": the source concept (short noun phrase, max 3 words)
+- "type": one of the defined relation types above (Tier 1 or Tier 2)
+- "destination": the target concept (short noun phrase, max 3 words)
+- "text": a short sentence describing the relationship between the two concepts
+
+Only extract relations that are explicitly stated or clearly implied in the text snippets. Do not invent relations absent from the text.
+Return ONLY a valid JSON object with one array, "relations", and no additional text. If nothing matches return {"relations": []}."""
+
+#: Known default combined extraction templates. A saved
+#: ``concept_relations_prompt`` matching one of these (whitespace-normalized)
+#: is treated as the default two-stage pipeline; any other prompt is a custom
+#: one-stage prompt.
+CONCEPT_RELATIONS_DEFAULT_TEMPLATES = (CONCEPT_RELATIONS_EXTRACTION_TEMPLATE,)
+
+
+def _normalize_prompt_whitespace(prompt: str) -> str:
+    """Collapse runs of whitespace so cosmetic edits do not change prompt detection."""
+    return " ".join((prompt or "").split())
+
+
+def _is_default_concept_relations_prompt(prompt: str | None) -> bool:
+    """Whether ``prompt`` is empty or a known default combined extraction template."""
+    if not prompt or not prompt.strip():
+        return True
+    normalized = _normalize_prompt_whitespace(prompt)
+    return any(
+        normalized == _normalize_prompt_whitespace(template)
+        for template in CONCEPT_RELATIONS_DEFAULT_TEMPLATES
+    )
+
+
+def _concept_relations_prompt_mode(prompt: str | None) -> str:
+    """Return ``"default"`` for empty/known default prompts, ``"custom"`` otherwise."""
+    return "default" if _is_default_concept_relations_prompt(prompt) else "custom"
 
 
 async def wipe_tenant_graph_data(agent_key: str) -> None:
