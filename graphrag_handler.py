@@ -7234,6 +7234,187 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         )
         return {"status": "done", "processed": len(relations.get("relations", []))}
 
+    @classmethod
+    def _batch_point_texts(
+        cls, batch: Dict[str, Any], ordered_points: List[Any]
+    ) -> List[str]:
+        """Ordered point contents of a planned batch (for point-boundary splits).
+
+        ``point_refs`` carry the ``arrival_index`` into ``ordered_points`` (the
+        same list passed to ``_plan_extraction_batches``). When refs are absent
+        or unusable, fall back to the batch's joined ``text`` as one point.
+        """
+        texts: List[str] = []
+        for ref in batch.get("point_refs") or []:
+            arrival_index = ref.get("arrival_index")
+            if not isinstance(arrival_index, int) or not (
+                0 <= arrival_index < len(ordered_points)
+            ):
+                continue
+            content, _ = cls._point_content_and_metadata(
+                ordered_points[arrival_index]
+            )
+            if isinstance(content, str) and content.strip():
+                texts.append(content)
+        if not texts:
+            text = batch.get("text", "")
+            if isinstance(text, str) and text.strip():
+                texts = [text]
+        return texts
+
+    def _format_known_concepts(self, concepts: List[Dict[str, Any]]) -> str:
+        """Compact ``name (TYPE)`` known-concept list in importance order.
+
+        Capped at ``concept_extraction_known_concepts_max``; returns ``(none)``
+        when there is nothing to pass (empty list or a zero cap).
+        """
+        limit = max(0, int(self._concept_extraction_known_concepts_max))
+        if limit <= 0:
+            return "(none)"
+        lines: List[str] = []
+        for concept in concepts:
+            if len(lines) >= limit:
+                break
+            text = str(concept.get("text") or "").strip()
+            if not text:
+                continue
+            ctype, _ = self._resolve_concept_entity_type(concept.get("type"))
+            lines.append(f"{text} ({ctype})")
+        return "\n".join(lines) if lines else "(none)"
+
+    def _merge_concepts(
+        self,
+        merged: List[Dict[str, Any]],
+        incoming: List[Dict[str, Any]],
+        *,
+        batch_index: int | None = None,
+    ) -> List[Dict[str, Any]]:
+        """Merge batch concepts into the global list by store identity.
+
+        Dedupe identity is ``_normalize_entity_name(text)`` (the same string
+        the store hashes), not casefold alone. First appearance fixes the
+        position (importance order); duplicates update in place: a specific
+        whitelisted type replaces the ``CONCEPT`` fallback, the longest
+        definition/description is kept, and batch provenance accumulates.
+        ``_norm`` stays the casefolded text the parser emits so
+        ``_store_concept_relations`` can still resolve relation endpoints.
+        """
+        index: Dict[str, Dict[str, Any]] = {}
+        for concept in merged:
+            text = str(concept.get("text") or "").strip()
+            key = _normalize_entity_name(text)
+            if key:
+                index[key] = concept
+        for concept in incoming:
+            if not isinstance(concept, dict):
+                continue
+            text = str(concept.get("text") or "").strip()
+            if not text:
+                continue
+            key = _normalize_entity_name(text)
+            if not key:
+                continue
+            ctype, _ = self._resolve_concept_entity_type(concept.get("type"))
+            existing = index.get(key)
+            if existing is None:
+                entry: Dict[str, Any] = {
+                    "type": ctype,
+                    "text": text,
+                    "_norm": text.casefold(),
+                }
+                for field in ("definition", "description"):
+                    value = concept.get(field)
+                    if isinstance(value, str) and value.strip():
+                        entry[field] = value
+                if batch_index is not None:
+                    entry["batch_indices"] = [batch_index]
+                merged.append(entry)
+                index[key] = entry
+                continue
+            if existing.get("type") == "CONCEPT" and ctype != "CONCEPT":
+                existing["type"] = ctype
+            for field in ("definition", "description"):
+                value = concept.get(field)
+                if not isinstance(value, str) or not value.strip():
+                    continue
+                current = existing.get(field)
+                if not isinstance(current, str) or len(value) > len(current):
+                    existing[field] = value
+            if batch_index is not None:
+                batches = existing.setdefault("batch_indices", [])
+                if batch_index not in batches:
+                    batches.append(batch_index)
+        return merged
+
+    async def _extract_concepts_in_batches(
+        self,
+        batches: List[Dict[str, Any]],
+        ordered_points: List[Any],
+        *,
+        llm: Any,
+        attempt: int = 1,
+        source: str | None = None,
+    ) -> Dict[str, Any]:
+        """Stage 1: extract concepts per planned batch with known-concept feedback.
+
+        Batches are processed sequentially in plan order. Each batch prompt gets
+        the compact known-concept list built from the concepts merged so far
+        (importance order, capped at ``concept_extraction_known_concepts_max``)
+        and asks only for new concepts. Returned concepts are merged globally by
+        ``_normalize_entity_name`` (store identity), preserving first-appearance
+        importance order. No Neo4j write happens here: a batch failure returns
+        its ``not_ready``/``error`` outcome and the caller stores once after both
+        stages.
+        """
+        merged: List[Dict[str, Any]] = []
+        total = len(batches)
+        for position, batch in enumerate(batches):
+            batch_index = batch.get("batch_index", position)
+            if not isinstance(batch_index, int):
+                batch_index = position
+            batch_scope = f"batch {batch_index + 1} of {total}"
+            known_concepts = self._format_known_concepts(merged)
+            point_texts = self._batch_point_texts(batch, ordered_points)
+            if not point_texts:
+                continue
+
+            async def extract_fn(
+                text: str,
+                *,
+                llm: Any,
+                attempt: int = 1,
+                source: str | None = None,
+                _known: str = known_concepts,
+                _scope: str = batch_scope,
+            ) -> Dict[str, Any]:
+                return await self._llm_extract_concepts_batch(
+                    text,
+                    known_concepts=_known,
+                    batch_scope=_scope,
+                    llm=llm,
+                    attempt=attempt,
+                    source=source,
+                )
+
+            outcome = await self._run_extraction_batch_with_split(
+                point_texts,
+                llm=llm,
+                attempt=attempt,
+                source=source,
+                extract_fn=extract_fn,
+            )
+            if outcome.get("status") != "done":
+                return outcome
+            self._merge_concepts(
+                merged, outcome.get("concepts", []), batch_index=batch_index
+            )
+        return {
+            "status": "done",
+            "concepts": merged,
+            "relations": [],
+            "processed": len(merged),
+        }
+
     @staticmethod
     def _is_usable_llm(llm: Any) -> bool:
         """A configured LLM that can actually extract (never the dumb default)."""
@@ -7305,6 +7486,202 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         if outcome.get("status") in ("done", "error"):
             self._clear_concept_timeout(source)
         return outcome
+
+    async def _llm_extract_concepts_batch(
+        self,
+        text: str,
+        *,
+        known_concepts: str = "(none)",
+        batch_scope: str = "batch 1 of 1",
+        llm: Any = None,
+        attempt: int = 1,
+        source: str | None = None,
+    ) -> Dict[str, Any]:
+        """Extract concepts for one batch with the concepts-only prompt/model.
+
+        Renders ``CONCEPT_BATCH_EXTRACTION_TEMPLATE`` with the raw concept
+        definitions, importance guidance, per-batch cap, compact known-concept
+        list, batch scope and batch text (``.replace`` because the template
+        contains JSON braces). Uses the capped ``ConceptBatchOutput`` model and
+        the shared structured-call fallbacks (reasoning/max_tokens), then
+        applies the same native/lenient parsing, dropped-item gate and
+        importance-order cap enforcement as the combined path. Returns
+        ``length_limit`` for provider length limits so the batch runner can
+        split; ``not_ready``/``error`` are truthful and never a silent ``done``.
+        """
+        if not self._is_usable_llm(llm):
+            log.error("[GraphRAG] No usable LLM configured for graph concept extraction")
+            return {
+                "status": "error",
+                "reason": "no LLM configured for graph concept extraction",
+            }
+        max_concepts = self._concept_extraction_max_concepts_per_batch
+        prompt = (
+            CONCEPT_BATCH_EXTRACTION_TEMPLATE
+            .replace("{concept_definitions}", self._raw_concept_definitions)
+            .replace("{importance_guidance}", self._concept_importance_guidance or "")
+            .replace("{max_concepts}", str(max_concepts))
+            .replace("{known_concepts}", known_concepts or "(none)")
+            .replace("{batch_scope}", batch_scope or "batch 1 of 1")
+            .replace("{text}", text)
+        )
+        output_model = self._build_llm_output_model("concepts")
+        call_timeout = self._concept_timeout_seconds(source)
+        try:
+            result = await self._run_structured_extraction_with_fallbacks(
+                prompt, llm, output_model, call_timeout
+            )
+            model = result.model
+            if hasattr(model, "model_dump"):
+                data = model.model_dump()
+            else:
+                data = model or {}
+            concepts = data.get("concepts") or []
+            raw = getattr(result, "text", "") or ""
+            concepts, _ = self._drop_unstorable_items(concepts, [])
+            if not concepts:
+                log.warning(
+                    f"[GraphRAG] LLM concept extraction produced empty concepts "
+                    f"(valid empty result); raw={raw[:300]!r}"
+                )
+                return {
+                    "status": "done",
+                    "concepts": [],
+                    "relations": [],
+                    "processed": 0,
+                }
+            dropped = self._count_dropped_items(raw, concepts, [])
+            if dropped > 0:
+                return {
+                    "status": "error",
+                    "reason": (
+                        f"partial LLM extraction: dropped={dropped} item(s); "
+                        f"raw={raw[:300]!r}"
+                    ),
+                }
+            concepts, _ = self._enforce_extraction_caps(
+                concepts, [], prompt_mode="default", source=source
+            )
+            return {"status": "done", "concepts": concepts, "relations": []}
+        except StructuredLLMError as e:
+            if _is_reasoning_mandatory_error(e):
+                log.error(
+                    "[GraphRAG] Reasoning cannot be disabled for this model "
+                    f"and the effort=low fallback also failed: {e}"
+                )
+                return {
+                    "status": "error",
+                    "reason": f"reasoning cannot be disabled for this model: {e}",
+                }
+            if _is_length_limit_error(e):
+                log.warning(
+                    f"[GraphRAG] LLM concept extraction hit a provider length "
+                    f"limit (attempt {attempt}): {e}"
+                )
+                return {
+                    "status": "length_limit",
+                    "reason": f"provider length limit: {e}",
+                }
+            raw = e.raw_text or ""
+            if not raw.strip():
+                log.warning(
+                    f"[GraphRAG] Transient structured LLM failure (attempt "
+                    f"{attempt}): {e}"
+                )
+                return {
+                    "status": "not_ready",
+                    "reason": f"transient structured LLM failure: {e}",
+                    "retry_after": 5,
+                }
+            log.warning(
+                f"[GraphRAG] Structured LLM concept extraction failed (attempt "
+                f"{attempt}), falling back to lenient parsing: {e}"
+            )
+            data = self._parse_concept_relations(raw)
+            concepts = data.get("concepts", [])
+            relations = data.get("relations", [])
+            if not concepts:
+                log.warning(
+                    f"[GraphRAG] LLM concept extraction produced empty concepts "
+                    f"(attempt {attempt}); raw={raw[:300]!r}"
+                )
+                if attempt <= 1:
+                    return {
+                        "status": "not_ready",
+                        "reason": (
+                            "unparsable LLM extraction "
+                            f"(attempt {attempt}); raw={raw[:300]!r}"
+                        ),
+                        "retry_after": 5,
+                    }
+                return {
+                    "status": "error",
+                    "reason": (
+                        "unparsable LLM extraction "
+                        f"after {attempt} attempt(s); raw={raw[:300]!r}"
+                    ),
+                }
+            dropped = self._count_dropped_items(raw, concepts, relations)
+            if dropped > 0:
+                return {
+                    "status": "error",
+                    "reason": (
+                        f"partial LLM extraction: dropped={dropped} item(s); "
+                        f"raw={raw[:300]!r}"
+                    ),
+                }
+            concepts, _ = self._enforce_extraction_caps(
+                concepts, [], prompt_mode="default", source=source
+            )
+            return {"status": "done", "concepts": concepts, "relations": []}
+        except Exception as e:  # noqa: BLE001 - client failure or timeout
+            if _is_length_limit_error(e):
+                log.warning(
+                    f"[GraphRAG] LLM concept extraction hit a provider length "
+                    f"limit (attempt {attempt}): {type(e).__name__}: {e}"
+                )
+                return {
+                    "status": "length_limit",
+                    "reason": (
+                        f"provider length limit: {type(e).__name__}: {e}"
+                    ),
+                }
+            if _is_timeout_error(e):
+                log.warning(
+                    f"[GraphRAG] LLM concept extraction timed out after "
+                    f"{call_timeout:g}s (attempt {attempt}): "
+                    f"{type(e).__name__}: {e}"
+                )
+                if self._escalate_concept_timeout(source):
+                    next_timeout = self._concept_timeout_seconds(source)
+                    return {
+                        "status": "not_ready",
+                        "reason": (
+                            f"LLM extraction timed out after {call_timeout:g}s "
+                            f"(attempt {attempt}); retrying with "
+                            f"{next_timeout:g}s"
+                        ),
+                        "retry_after": 5,
+                    }
+                return {
+                    "status": "error",
+                    "reason": (
+                        f"LLM extraction timed out after {call_timeout:g}s "
+                        f"after {attempt} attempt(s)"
+                    ),
+                }
+            log.warning(
+                f"[GraphRAG] Transient LLM concept extraction failure (attempt "
+                f"{attempt}): {type(e).__name__}: {e}"
+            )
+            return {
+                "status": "not_ready",
+                "reason": (
+                    "transient LLM extraction failure: "
+                    f"{type(e).__name__}: {e}"
+                ),
+                "retry_after": 5,
+            }
 
     async def _run_structured_extraction_with_fallbacks(
         self,
@@ -7748,12 +8125,17 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         attempt: int = 1,
         source: str | None = None,
         depth: int = 0,
+        extract_fn: Any = None,
     ) -> Dict[str, Any]:
         """Run one extraction batch, recursively splitting on length limits.
 
         ``point_texts`` are the ordered point contents of the batch; they are
-        joined with ``"\\n\\n"`` for the ``_llm_extract_relations`` call. A
-        ``length_limit`` outcome is split recursively, in order:
+        joined with ``"\\n\\n"`` for the extraction call. ``extract_fn``
+        optionally replaces ``_llm_extract_relations`` (concepts-only Stage 1
+        calls reuse the same splitter); it is called as
+        ``extract_fn(text, llm=..., attempt=..., source=...)`` and must return
+        the same outcome shape. A ``length_limit`` outcome is split
+        recursively, in order:
 
         1. point boundary when more than one point text is available;
         2. paragraph boundary (``"\\n\\n"``);
@@ -7771,7 +8153,8 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
         if not texts:
             return {"status": "error", "reason": "no text to extract"}
         text = "\n\n".join(texts)
-        outcome = await self._llm_extract_relations(
+        extractor = extract_fn or self._llm_extract_relations
+        outcome = await extractor(
             text, llm=llm, attempt=attempt, source=source
         )
         if outcome.get("status") != "length_limit":
@@ -7806,6 +8189,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             attempt=attempt,
             source=source,
             depth=depth + 1,
+            extract_fn=extract_fn,
         )
         if left.get("status") != "done":
             return left
@@ -7815,6 +8199,7 @@ class GraphRAGHandler(EpochMixin, BaseVectorDatabaseHandler):
             attempt=attempt,
             source=source,
             depth=depth + 1,
+            extract_fn=extract_fn,
         )
         if right.get("status") != "done":
             return right
